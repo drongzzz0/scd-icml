@@ -1,0 +1,68 @@
+{
+  "profile_id": "scale-kv-qwen3-4b-to-14b-example",
+  "method_id": "scale_kv_v1",
+  "source": {
+    "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+    "config_sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+    "tokenizer_sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+    "chat_template_sha256": "0000000000000000000000000000000000000000000000000000000000000004",
+    "num_layers": 36,
+    "num_kv_heads": 8,
+    "head_dim": 128,
+    "dtype": "bfloat16",
+    "rope": {
+      "rope_type": "default",
+      "theta": 1000000
+    },
+    "attention": {
+      "layer_types": [
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full",
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full",
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full",
+        "full", "full", "full", "full", "full", "full"
+      ],
+      "sliding_window": null
+    }
+  },
+  "target": {
+    "manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000011",
+    "config_sha256": "0000000000000000000000000000000000000000000000000000000000000012",
+    "tokenizer_sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+    "chat_template_sha256": "0000000000000000000000000000000000000000000000000000000000000004",
+    "num_layers": 40,
+    "num_kv_heads": 8,
+    "head_dim": 128,
+    "dtype": "bfloat16",
+    "rope": {
+      "rope_type": "default",
+      "theta": 1000000
+    },
+    "attention": {
+      "layer_types": [
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full",
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full",
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full",
+        "full", "full", "full", "full", "full", "full", "full", "full", "full", "full"
+      ],
+      "sliding_window": null
+    }
+  },
+  "reader": {
+    "kind": "none",
+    "base_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000011"
+  },
+  "route": {
+    "has_k_residual": true,
+    "has_v_readout": true,
+    "vres_features": "kv",
+    "exact_chunk_size": 1
+  },
+  "layer_map": [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+    10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    30, 31, 32, 33, 34, 35, 35, 35, 35, 35
+  ],
+  "numeric_version": "scale-kv-v1-bf16",
+  "asset_manifest_sha256": "0000000000000000000000000000000000000000000000000000000000000099"
+}

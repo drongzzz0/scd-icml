@@ -115,6 +115,7 @@ class SCDGPUConnectorV1(EventConnectorMixin, RegisteredKVMixin, KVConnectorBase_
         meta = self._get_connector_metadata()
         if meta is None:
             return
+        step_paged_cache: dict[tuple[int, int, int, int], torch.Tensor] = {}
         for rid, admission, indices in meta.loads:
             if self._async_loading:
                 self._load_async(rid, admission, indices)
@@ -130,7 +131,13 @@ class SCDGPUConnectorV1(EventConnectorMixin, RegisteredKVMixin, KVConnectorBase_
                 if (self._stream_fast_load and not self._load_diagnostics
                         and entry is not None and entry.get('packed_kind') == 'lnh2d'):
                     registry.load_packed_fast(
-                        admission, rid, destinations, indices, self.capability, sync_after_write=False
+                        admission,
+                        rid,
+                        destinations,
+                        indices,
+                        self.capability,
+                        sync_after_write=False,
+                        paged_cache=step_paged_cache,
                     )
                 else:
                     with torch.inference_mode(False), torch.no_grad():

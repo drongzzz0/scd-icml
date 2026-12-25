@@ -12,16 +12,16 @@ license = {text = "MIT"}
 authors = [
   {name = "SCD Authors"}
 ]
-
-[project.urls]
-Homepage = "https://github.com/drongzzz0/scd-icml"
-Repository = "https://github.com/drongzzz0/scd-icml"
 dependencies = [
   "numpy>=1.26.0",
   "safetensors>=0.4.0",
   "torch>=2.2.0",
   "transformers>=4.45.0"
 ]
+
+[project.urls]
+Homepage = "https://github.com/drongzzz0/scd-icml"
+Repository = "https://github.com/drongzzz0/scd-icml"
 
 [project.optional-dependencies]
 ml = [

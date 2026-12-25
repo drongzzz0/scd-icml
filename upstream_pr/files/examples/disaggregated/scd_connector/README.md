@@ -2,7 +2,10 @@
 
 `SCDConnectorV1` connects [Semantic Cache Distillation (`scd-icml`)](https://github.com/drongzzz0/scd-icml) to vLLM's V1 `KVConnectorBase_V1` interface.
 
-Unlike homogeneous KV cache connectors that require identical producer and consumer model architectures, `SCDConnectorV1` transfers prefix context from a lightweight producer model (e.g., `MistralLite` with full sliding-window-free context) into a stronger target model (e.g., `Mistral-7B-Instruct-v0.2`) using hybrid layerwise **Reuse** projections and **Learned Shared-Residual Patch** projections.
+Unlike homogeneous KV cache connectors that require identical producer and consumer model architectures, `SCDConnectorV1` transfers prefix context across models in two supported converter modes:
+
+- **`icml_reuse_patch` (SCD v2)**: Same-scale / cross-RoPE-`theta` / base-to-instruct transfer (e.g., `MistralLite <-> Mistral-7B-v0.1`, `Qwen2.5-7B`, `Llama-3.1-8B`, `Qwen3-1.7B`) via Split-Half pre-RoPE **Layerwise Reuse** + **Learned Shared-Residual Patch**.
+- **`scale_kv_v1` (SCALE-KV)**: Heterogeneous small-to-large cross-size prefill-to-decode transfer (e.g., `Qwen3-4B -> Qwen3-14B`) via ridge affine K + rank-`r` SiLU residual + frozen QR V basis/decoder/readout.
 
 ## Installation
 
@@ -24,7 +27,7 @@ pip install "git+https://github.com/drongzzz0/scd-icml.git"
 python examples/disaggregated/scd_connector/cross_model_kv_handoff.py \
   --profile /path/to/profile.json \
   --assets /path/to/imported_assets \
-  --target-model /path/to/Mistral-7B-Instruct-v0.2 \
+  --target-model /path/to/Mistral-7B-v0.1 \
   --target-manifest /path/to/model_manifest.json \
   --prefix-ids /path/to/prefix_ids.json \
   --prompt-ids /path/to/prompt_ids.json

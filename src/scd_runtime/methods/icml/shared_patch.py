@@ -21,9 +21,17 @@ class CompiledSharedPatch:
     w_bottleneck: torch.Tensor
     w_delta_active: torch.Tensor
     b_delta_active: torch.Tensor
+    compute_dtype: torch.dtype = torch.float32
+    fused_blocks: tuple[tuple[torch.Tensor, torch.Tensor], ...] = ()
 
 
-def compile_shared_patch(assets, active_layers: tuple[int, ...], device: torch.device) -> CompiledSharedPatch | None:
+def compile_shared_patch(
+    assets,
+    active_layers: tuple[int, ...],
+    device: torch.device,
+    *,
+    compute_dtype: torch.dtype = torch.float32,
+) -> CompiledSharedPatch | None:
     if not active_layers:
         return None
     blocks = assets.metadata.get('shared_num_blocks')
@@ -31,12 +39,17 @@ def compile_shared_patch(assets, active_layers: tuple[int, ...], device: torch.d
         raise MissingAsset('shared_num_blocks required')
 
     def w(name):
-        return tensor(assets, 'shared.' + name, device, torch.float32).contiguous()
+        return tensor(assets, 'shared.' + name, device, compute_dtype).contiguous()
 
     layer_ids = torch.tensor(active_layers, device=device, dtype=torch.long)
     block_weights = tuple(
         (w(f'blocks.{i}.gate_proj.weight'), w(f'blocks.{i}.up_proj.weight'), w(f'blocks.{i}.down_proj.weight'))
         for i in range(blocks)
+    )
+    fused_blocks = (
+        tuple((torch.cat((wg, wu), dim=0).contiguous(), wd) for wg, wu, wd in block_weights)
+        if compute_dtype != torch.float32
+        else ()
     )
     return CompiledSharedPatch(
         num_blocks=blocks,
@@ -49,11 +62,31 @@ def compile_shared_patch(assets, active_layers: tuple[int, ...], device: torch.d
         w_bottleneck=w('bottleneck_proj.weight'),
         w_delta_active=w('delta_h_weight').index_select(0, layer_ids).contiguous(),
         b_delta_active=w('delta_h_bias').index_select(0, layer_ids).unsqueeze(1).contiguous(),
+        compute_dtype=compute_dtype,
+        fused_blocks=fused_blocks,
     )
 
 
 def shared_hidden_compiled(x: torch.Tensor, plan: CompiledSharedPatch) -> torch.Tensor:
     L, n, H = x.shape
+    dtype = plan.compute_dtype
+
+    if dtype != torch.float32:
+        def norm_bf(value: torch.Tensor) -> torch.Tensor:
+            f = value.float()
+            return (f * f.pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()).to(dtype)
+
+        x_cast = x if x.dtype == dtype else x.to(dtype)
+        flat = x_cast.reshape(-1, H)
+        embed = plan.embed_active.expand(-1, n, -1)
+        h = torch.nn.functional.linear(norm_bf(flat), plan.w_input, plan.b_input) + embed.reshape(L * n, -1)
+        for w_gate_up, w_down in plan.fused_blocks:
+            gu = torch.nn.functional.linear(norm_bf(h), w_gate_up)
+            gate, up = gu.chunk(2, dim=-1)
+            h = h + torch.nn.functional.linear(torch.nn.functional.silu(gate) * up, w_down)
+        bottleneck = torch.nn.functional.linear(norm_bf(h), plan.w_bottleneck).reshape(L, n, -1)
+        delta = torch.bmm(bottleneck, plan.w_delta_active) + plan.b_delta_active
+        return x_cast + delta
 
     def norm(value):
         return value * value.pow(2).mean(-1, keepdim=True).add(1e-6).rsqrt()
@@ -96,6 +129,55 @@ def shared_hidden(x, layer_ids, assets):
     bottleneck = linear(norm(h), 'bottleneck_proj', False).reshape(L, n, -1)
     delta = torch.bmm(bottleneck, weight('delta_h_weight').index_select(0, layer_ids)) + weight('delta_h_bias').index_select(0, layer_ids).unsqueeze(1)
     return x + delta
+
+
+def build_split_half_rope_tables(
+    identity,
+    max_len: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+    *,
+    native_cpu_init: bool = True,
+):
+    """Build HuggingFace-standard split-half RoPE tables matching Mistral/Llama/Qwen."""
+    cfg = identity.rope
+    if cfg.get('rope_type', 'default') != 'default' or cfg.get('factor', 1) != 1 or cfg.get('attention_factor', 1) != 1:
+        raise UnsupportedProfile('Reuse scaled rotary not qualified')
+    d = identity.head_dim
+    theta = cfg.get('theta', cfg.get('rope_theta'))
+    if not theta or theta <= 0 or d % 2:
+        raise UnsupportedProfile('invalid rotary configuration')
+    inv = 1.0 / (
+        float(theta) ** (torch.arange(0, d, 2, device='cpu' if native_cpu_init else device, dtype=torch.float32) / d)
+    )
+    if native_cpu_init:
+        inv = inv.to(device=device)
+    angles = torch.outer(torch.arange(max_len, device=device, dtype=torch.float32), inv)
+    emb = torch.cat((angles, angles), dim=-1)
+    cos = emb.cos().to(dtype)[None, None, :].contiguous()
+    sin = emb.sin().to(dtype)[None, None, :].contiguous()
+    return cos, sin
+
+
+def apply_split_half_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+    n = x.shape[2]
+    c = cos[:, :, :n, :]
+    s = sin[:, :, :n, :]
+    half = x.shape[-1] // 2
+    rot_y = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+    return x * c + rot_y * (-s if inverse else s)
+
+
+def split_half_rope(x: torch.Tensor, identity, inverse: bool = False, *, native_cpu_init: bool = True) -> torch.Tensor:
+    """Apply HuggingFace-standard split-half RoPE (or its inverse) for v4 Reuse."""
+    cos, sin = build_split_half_rope_tables(
+        identity,
+        x.shape[2],
+        x.device,
+        dtype=x.dtype,
+        native_cpu_init=native_cpu_init,
+    )
+    return apply_split_half_rope(x, cos, sin, inverse=inverse)
 
 
 def build_paired_rope_tables(identity, max_len: int, device: torch.device, dtype: torch.dtype = torch.float32):

@@ -10,6 +10,7 @@ import torch
 
 from scd_runtime.assets.manifest import load_assets
 from scd_runtime.contracts.types import (
+    SUPPORTED_METHOD_IDS,
     MethodAssets,
     PrefixContract,
     TargetKV,
@@ -20,7 +21,7 @@ from scd_runtime.contracts.types import (
 )
 from scd_runtime.contracts.identity import fingerprint, profile_fingerprint, sha256
 from scd_runtime.errors import IdentityMismatch, StoreCapacityExceeded, UnsupportedProfile
-from scd_runtime.methods.icml.backend import ICMLBackend
+from scd_runtime.methods import get_backend
 from scd_runtime.providers.hf.config_identity import check_config_identity
 from scd_runtime.providers.hf.loading import load_source_provider
 from scd_runtime.providers.hf.projections import TargetProjectionProvider
@@ -30,7 +31,7 @@ from scd_runtime.transport.resident import (
     register_registry,
     unregister_registry,
 )
-from .cache_worker import SCDCacheWorkerExtension
+from .cache_worker import SCDCacheWorkerExtension, unwrap_scd_connector
 
 
 class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
@@ -41,29 +42,36 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
         cfg = self.vllm_config
         extra = cfg.kv_transfer_config
         p = profile_from_dict(profile_data)
+        lora_mismatch = (
+            (p.reader.kind == 'none' and cfg.lora_config is not None)
+            or (p.reader.kind == 'vllm_lora' and cfg.lora_config is None)
+        )
         if (
-            p.method_id != 'icml_reuse_patch'
-            or p.reader.kind != 'none'
+            p.method_id not in SUPPORTED_METHOD_IDS
             or extra.get_from_extra_config('resident_session', None) != session_id
             or extra.get_from_extra_config('scd_profile', {}) != to_data(p)
             or cfg.parallel_config.tensor_parallel_size != 1
             or cfg.parallel_config.pipeline_parallel_size != 1
             or cfg.model_config.quantization is not None
-            or cfg.lora_config is not None
+            or lora_mismatch
         ):
-            raise UnsupportedProfile('resident worker requires a single-GPU ICML session')
+            raise UnsupportedProfile('resident worker requires a single-GPU SCD/SCALE-KV session')
 
         check_config_identity(cfg.model_config.hf_config, p.target)
         device = next(self.get_model().parameters()).device
         if device.type != 'cuda':
             raise UnsupportedProfile('CUDA worker device required')
 
-        torch.set_float32_matmul_precision('highest')
-        torch.backends.cudnn.allow_tf32 = False
+        backend = get_backend(p.method_id)
+        if backend.uses_bf16_tensor_cores(p):
+            torch.set_float32_matmul_precision('high')
+            torch.backends.cudnn.allow_tf32 = True
+        else:
+            torch.set_float32_matmul_precision('highest')
+            torch.backends.cudnn.allow_tf32 = False
 
         t = time.perf_counter()
         assets = load_assets(assets_root, p)
-        backend = ICMLBackend()
 
         source_attn_impl = extra.get_from_extra_config('source_attn_implementation', None)
         source_fast_mask = bool(extra.get_from_extra_config('source_fast_causal_mask', False))
@@ -86,8 +94,9 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
                 {k: v.to(device=device).clone() for k, v in values.items()},
                 assets.metadata,
             )
-        backend.shared_identity_layers(gpu_assets)
-        projections = TargetProjectionProvider.from_assets(gpu_assets)
+        if hasattr(backend, 'shared_identity_layers'):
+            backend.shared_identity_layers(gpu_assets)
+        projections = TargetProjectionProvider.from_assets(gpu_assets) if backend.requires_target_projections(p) else None
         compiled_plan = backend.compile_plan(
             gpu_assets,
             projections,
@@ -112,7 +121,7 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
         registry_options = {'device': device, 'max_entries': cfg.scheduler_config.max_num_seqs}
         if p.target.attention.get('sliding_window') is not None:
             from vllm.distributed.kv_transfer.kv_transfer_state import get_kv_transfer_group
-            actual_profile, capability = get_kv_transfer_group()._cache_contract()
+            actual_profile, capability = unwrap_scd_connector(get_kv_transfer_group())._cache_contract()
             if actual_profile != p or capability.max_model_len != cfg.model_config.max_model_len:
                 raise IdentityMismatch('actual SWA cache capability differs from the configured worker')
             registry_options['capability'] = capability
@@ -268,6 +277,19 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
             'target_snapshot_bytes': target,
         }
 
+    def _wrap_shared_packed(self, p, prefix: PrefixContract, packed_tensor: torch.Tensor) -> TargetKV:
+        """Wrap an immutable owned [L, N, H, 2*D] tensor into a TargetKV without cloning VRAM."""
+        D = p.target.head_dim
+        with torch.inference_mode(False), torch.no_grad():
+            layers = tuple(
+                (
+                    packed_tensor[i, :, :, :D].transpose(0, 1).unsqueeze(0),
+                    packed_tensor[i, :, :, D:].transpose(0, 1).unsqueeze(0),
+                )
+                for i in range(p.target.num_layers)
+            )
+        return TargetKV(p.target, p.reader, prefix, layers, fingerprint(p, prefix), packed_kv=packed_tensor)
+
     def _memo_lookup(self, state, prefix: PrefixContract, source_info: dict) -> TargetKV | None:
         if state['memo_max_entries'] <= 0:
             return None
@@ -279,18 +301,7 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
             return None
         cache.move_to_end(key)
         state['memo_hits'] += 1
-        p = state['registry'].profile
-        D = p.target.head_dim
-        with torch.inference_mode(False), torch.no_grad():
-            packed_clone = packed_cached.clone()
-            layers = tuple(
-                (
-                    packed_clone[i, :, :, :D].transpose(0, 1).unsqueeze(0),
-                    packed_clone[i, :, :, D:].transpose(0, 1).unsqueeze(0),
-                )
-                for i in range(p.target.num_layers)
-            )
-        return TargetKV(p.target, p.reader, prefix, layers, fingerprint(p, prefix), packed_kv=packed_clone)
+        return self._wrap_shared_packed(state['registry'].profile, prefix, packed_cached)
 
     def _memo_store(self, state, prefix: PrefixContract, source_info: dict, packed_kv: torch.Tensor | None) -> None:
         if state['memo_max_entries'] <= 0 or packed_kv is None:
@@ -306,8 +317,11 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
         while cache and (len(cache) >= state['memo_max_entries'] or state['memo_bytes'] + nbytes > state['memo_max_bytes']):
             _, evicted = cache.popitem(last=False)
             state['memo_bytes'] -= evicted.numel() * evicted.element_size()
-        with torch.inference_mode(False), torch.no_grad():
-            stored = packed_kv.detach().clone()
+        if packed_kv.is_contiguous() and packed_kv._base is None and not packed_kv.is_inference():
+            stored = packed_kv
+        else:
+            with torch.inference_mode(False), torch.no_grad():
+                stored = packed_kv.detach().clone()
         cache[key] = stored
         state['memo_bytes'] += nbytes
 
@@ -601,7 +615,7 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
             parsed = []
             p = registry.profile
             per_tok_target = p.target.num_layers * p.target.num_kv_heads * p.target.head_dim * 4
-            total_new_bytes = 0
+            unique_dedup_bytes: dict[tuple[str, str | None], int] = {}
             for item in batch_items:
                 if item.get('mode', 'E') != 'E':
                     raise UnsupportedProfile('batch fused prepare supports mode="E" only')
@@ -609,16 +623,16 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
                 self._validate_admit_bounds(state, prompt_ids, max_new_tokens, import_policy)
                 prefix = self._scd_gpu_prefix(state, item['prefix_data'])
                 prompt, source_info = self._scd_source_prompt(state, prefix, item.get('full_prompt_ids'))
-                total_new_bytes += len(prefix.token_ids) * per_tok_target
+                dedup_key = (sha256(prefix), source_info['source_prompt_digest'])
+                unique_dedup_bytes.setdefault(dedup_key, len(prefix.token_ids) * per_tok_target)
                 parsed.append((item, prefix, prompt, source_info))
 
-            existing_bytes = sum(e['bytes'] for e in registry._entries.values())
-            if existing_bytes + total_new_bytes > registry.capacity_bytes:
+            existing_bytes = registry._unique_snapshot_bytes()
+            if existing_bytes + sum(unique_dedup_bytes.values()) > registry.capacity_bytes:
                 raise StoreCapacityExceeded('resident snapshots exceed aggregate capacity')
 
             torch.cuda.reset_peak_memory_stats(registry.device)
             block = self.vllm_config.cache_config.block_size
-            D = p.target.head_dim
             batch_cache: dict[tuple[str, str | None], torch.Tensor] = {}
             created: list[tuple[str, str | None]] = []
             published_stage = []
@@ -636,17 +650,7 @@ class GPUResidentWorkerExtension(SCDCacheWorkerExtension):
                     if dedup_key in batch_cache:
                         batch_dedup_hit = True
                         t1 = time.perf_counter()
-                        base_packed = batch_cache[dedup_key]
-                        with torch.inference_mode(False), torch.no_grad():
-                            packed_clone = base_packed.clone()
-                            layers = tuple(
-                                (
-                                    packed_clone[i, :, :, :D].transpose(0, 1).unsqueeze(0),
-                                    packed_clone[i, :, :, D:].transpose(0, 1).unsqueeze(0),
-                                )
-                                for i in range(p.target.num_layers)
-                            )
-                        kv = TargetKV(p.target, p.reader, prefix, layers, fingerprint(p, prefix), packed_kv=packed_clone)
+                        kv = self._wrap_shared_packed(p, prefix, batch_cache[dedup_key])
                         convert_ms = (time.perf_counter() - t1) * 1000
                     else:
                         kv = self._memo_lookup(state, prefix, source_info)

@@ -12,7 +12,7 @@ def tensor(assets, key, device, dtype=None):
     return value.to(device=device, dtype=target_dtype)
 
 
-def validate_source(state, profile):
+def validate_source(state, profile, *, require_same_geometry: bool = True):
     if state.source != profile.source:
         raise IdentityMismatch('source model differs')
     if (state.prefix.tokenizer_sha256 != profile.source.tokenizer_sha256
@@ -25,7 +25,7 @@ def validate_source(state, profile):
     for pair in state.kv:
         if len(pair) != 2 or any(tuple(t.shape) != shape or t.dtype != torch.bfloat16 or t.device != device for t in pair):
             raise IdentityMismatch('invalid BF16 source geometry/device')
-    if (profile.source.num_kv_heads, profile.source.head_dim) != (profile.target.num_kv_heads, profile.target.head_dim):
+    if require_same_geometry and (profile.source.num_kv_heads, profile.source.head_dim) != (profile.target.num_kv_heads, profile.target.head_dim):
         raise UnsupportedProfile('KV geometry conversion not implemented')
     return device
 

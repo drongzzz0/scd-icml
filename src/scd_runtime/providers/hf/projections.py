@@ -11,6 +11,7 @@ class TargetProjectionProvider:
         self.tensors = tensors
         self._compiled_device = None
         self._compiled_layers = {}
+        self._batched_kv_plan = None
 
     @classmethod
     def from_assets(cls, assets):
@@ -23,8 +24,10 @@ class TargetProjectionProvider:
         dev = torch.device(device)
         if self._compiled_device == dev and set(layers).issubset(self._compiled_layers):
             return
-        cache = {}
+        cache = dict(self._compiled_layers) if self._compiled_device == dev else {}
         for layer in layers:
+            if layer in cache:
+                continue
             prefix = f'projection.{layer}.'
             try:
                 wk = self.tensors[prefix + 'k_weight'].to(device=dev, dtype=torch.bfloat16)
@@ -46,6 +49,99 @@ class TargetProjectionProvider:
             cache[layer] = (wk, bk, wv, bv, norm, eps)
         self._compiled_device = dev
         self._compiled_layers = cache
+
+    def prepare_batched_kv(self, device, layers: tuple[int, ...]) -> bool:
+        """Stack uniform Patch layers' (k_proj, v_proj) weights into one [P, H_in, 2*KV_dim] Tensor-Core bmm plan."""
+        layers_tuple = tuple(layers)
+        if not layers_tuple:
+            self._batched_kv_plan = None
+            return False
+        dev = torch.device(device)
+        if (
+            self._batched_kv_plan is not None
+            and self._batched_kv_plan['device'] == dev
+            and self._batched_kv_plan['layers'] == layers_tuple
+        ):
+            return True
+        self.prepare_device(dev, layers_tuple)
+        entries = [self._compiled_layers[layer] for layer in layers_tuple]
+        wk_shapes = {tuple(e[0].shape) for e in entries}
+        wv_shapes = {tuple(e[2].shape) for e in entries}
+        if len(wk_shapes) != 1 or len(wv_shapes) != 1:
+            self._batched_kv_plan = None
+            return False
+        # Fuse [wk; wv] transposed for torch.bmm: [P, H_in, 2 * KV_dim]
+        w_kv_t = torch.stack(
+            [torch.cat((wk, wv), dim=0).transpose(0, 1) for wk, _, wv, _, _, _ in entries],
+            dim=0,
+        ).contiguous()
+        has_bias = any(bk is not None or bv is not None for _, bk, _, bv, _, _ in entries)
+        kv_dim = entries[0][0].shape[0]
+        b_kv = None
+        if has_bias:
+            zero_vec = torch.zeros(kv_dim, device=dev, dtype=torch.bfloat16)
+            b_kv = torch.stack(
+                [
+                    torch.cat((bk if bk is not None else zero_vec, bv if bv is not None else zero_vec), dim=0)
+                    for _, bk, _, bv, _, _ in entries
+                ],
+                dim=0,
+            ).unsqueeze(1).contiguous()
+        has_norm = any(norm is not None for _, _, _, _, norm, _ in entries)
+        norm_stack = None
+        norm_eps = None
+        if has_norm:
+            if not all(norm is not None for _, _, _, _, norm, _ in entries):
+                self._batched_kv_plan = None
+                return False
+            eps_set = {eps for _, _, _, _, _, eps in entries}
+            if len(eps_set) != 1:
+                self._batched_kv_plan = None
+                return False
+            norm_stack = torch.stack([norm for _, _, _, _, norm, _ in entries], dim=0)[:, None, None, :].contiguous()
+            norm_eps = next(iter(eps_set))
+        self._batched_kv_plan = {
+            'device': dev,
+            'layers': layers_tuple,
+            'w_kv_t': w_kv_t,
+            'b_kv': b_kv,
+            'norm_stack': norm_stack,
+            'norm_eps': norm_eps,
+            'kv_dim': kv_dim,
+        }
+        return True
+
+    def project_batched(self, layers: tuple[int, ...], stacked_hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Project [P, n, H_in] across all P Patch layers in one fused BF16 Tensor-Core bmm.
+
+        Returns (k_all, v_all) each of shape [P, H, n, D] in bfloat16.
+        """
+        plan = self._batched_kv_plan
+        if plan is None or plan['layers'] != tuple(layers) or plan['device'] != stacked_hidden.device:
+            if not self.prepare_batched_kv(stacked_hidden.device, tuple(layers)):
+                raw_k, raw_v = [], []
+                for idx, layer in enumerate(layers):
+                    k_i, v_i = self.project(layer, stacked_hidden[idx:idx + 1])
+                    raw_k.append(k_i.to(torch.bfloat16))
+                    raw_v.append(v_i.to(torch.bfloat16))
+                return torch.cat(raw_k, dim=0), torch.cat(raw_v, dim=0)
+            plan = self._batched_kv_plan
+
+        P, n, _ = stacked_hidden.shape
+        h, d = self.identity.num_kv_heads, self.identity.head_dim
+        kv_dim = plan['kv_dim']
+        x = stacked_hidden if stacked_hidden.dtype == torch.bfloat16 else stacked_hidden.to(dtype=torch.bfloat16)
+        kv = torch.bmm(x, plan['w_kv_t'])
+        if plan['b_kv'] is not None:
+            kv = kv + plan['b_kv']
+        k_flat, v_flat = kv.split(kv_dim, dim=-1)
+        k = k_flat.reshape(P, n, h, d).transpose(1, 2)
+        v = v_flat.reshape(P, n, h, d).transpose(1, 2)
+        if plan['norm_stack'] is not None:
+            kn = k.float()
+            kn = kn * torch.rsqrt(kn.square().mean(-1, keepdim=True) + plan['norm_eps'])
+            k = (kn * plan['norm_stack']).to(torch.bfloat16)
+        return k, v
 
     def project(self, layer, hidden):
         h, d = self.identity.num_kv_heads, self.identity.head_dim

@@ -11,8 +11,11 @@ def check_config_identity(config, identity):
         if geometry != (identity.num_layers, identity.num_kv_heads, identity.head_dim):
             raise IdentityMismatch('model KV geometry differs')
         rope = cfg.get('rope_parameters') or cfg.get('rope_scaling') or {}
-        if (set(rope) - {'rope_type', 'type', 'rope_theta'}
+        if (set(rope) - {'rope_type', 'type', 'rope_theta', 'partial_rotary_factor', 'factor', 'attention_factor'}
                 or rope.get('rope_type', rope.get('type', 'default')) != 'default'
+                or rope.get('partial_rotary_factor', 1.) != 1.
+                or rope.get('factor', 1.) != 1.
+                or rope.get('attention_factor', 1.) != 1.
                 or cfg.get('partial_rotary_factor', 1.) != 1.):
             raise UnsupportedProfile('only full-dimension default RoPE is implemented')
         theta = rope.get('rope_theta', cfg.get('rope_theta'))

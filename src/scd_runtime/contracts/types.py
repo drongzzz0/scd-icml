@@ -102,6 +102,11 @@ class ModelIdentity:
         object.__setattr__(self, 'attention', freeze(self.attention))
 
 
+SUPPORTED_METHOD_IDS = ('icml_reuse_patch', 'scale_kv_v1')
+SUPPORTED_READER_KINDS = ('none', 'vllm_lora')
+SUPPORTED_LORA_NUMERIC_MODES = ('vllm_native_lora', 'bf16', 'fp32')
+
+
 @dataclass(frozen=True)
 class ReaderIdentity:
     kind: str
@@ -115,10 +120,20 @@ class ReaderIdentity:
     def __post_init__(self):
         digest(self.base_manifest_sha256)
         object.__setattr__(self, 'targets', tuple(self.targets))
-        if self.kind != 'none':
-            raise ValueError('SCD-ICML uses target-native Reuse/Patch KV with kind="none"')
-        if self.weights_sha256 is not None or self.rank != 0 or self.alpha != 0 or self.targets or self.numeric_mode != 'none':
-            raise ValueError('none reader cannot contain adapter settings')
+        if self.kind == 'none':
+            if self.weights_sha256 is not None or self.rank != 0 or self.alpha != 0 or self.targets or self.numeric_mode != 'none':
+                raise ValueError('none reader cannot contain adapter settings')
+        elif self.kind == 'vllm_lora':
+            digest(self.weights_sha256, 'weights_sha256')
+            integer(self.rank, 'rank', minimum=1)
+            if type(self.alpha) not in (int, float) or not math.isfinite(self.alpha) or self.alpha <= 0:
+                raise ValueError('vllm_lora reader requires positive finite alpha')
+            if not self.targets or any(not isinstance(t, str) or not t for t in self.targets):
+                raise ValueError('vllm_lora reader requires nonempty target module names')
+            if self.numeric_mode not in SUPPORTED_LORA_NUMERIC_MODES:
+                raise ValueError(f'unsupported vllm_lora numeric_mode: {self.numeric_mode!r}')
+        else:
+            raise ValueError(f'unsupported reader kind: {self.kind!r}; expected one of {SUPPORTED_READER_KINDS}')
 
 
 @dataclass(frozen=True)
@@ -182,8 +197,10 @@ class MethodProfile:
     validation_protocol: ValidationProtocol | None = None
 
     def __post_init__(self):
-        if self.method_id != 'icml_reuse_patch':
-            raise ValueError('unknown method; expected icml_reuse_patch')
+        if self.method_id not in SUPPORTED_METHOD_IDS:
+            raise ValueError(f'unknown method {self.method_id!r}; expected one of {SUPPORTED_METHOD_IDS}')
+        if self.method_id == 'icml_reuse_patch' and self.reader.kind != 'none':
+            raise ValueError('icml_reuse_patch requires reader.kind="none"')
         if not isinstance(self.profile_id, str) or not self.profile_id or not isinstance(self.numeric_version, str) or not self.numeric_version:
             raise ValueError('profile identity required')
         digest(self.asset_manifest_sha256)

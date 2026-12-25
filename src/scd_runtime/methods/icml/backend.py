@@ -11,13 +11,20 @@ from .reuse import (
     compile_reuse_plan,
     reconstruct_layerwise_compiled,
     BATCHED_NUMERIC_VERSION,
+    COMPILED_NUMERIC_VERSIONS,
+    NATIVE_PATCH_ROPE_VERSIONS,
     NATIVE_ROPE_NUMERIC_VERSION,
+    SPLIT_HALF_BF16_NUMERIC_VERSION,
+    SPLIT_HALF_ROPE_NUMERIC_VERSION,
     check_numeric_version,
+    compiled_compute_dtype,
+    reuse_uses_split_half_rope,
 )
 from .patch import patch_layer
 from .shared_patch import (
     shared_hidden,
     paired_rope,
+    split_half_rope,
     CompiledSharedPatch,
     compile_shared_patch,
     shared_hidden_compiled,
@@ -38,6 +45,8 @@ class CompiledICMLPlan:
     reuse_plan: CompiledReusePlan | None
     shared_patch_plan: CompiledSharedPatch | None
     patch_rope_tables: tuple[torch.Tensor, torch.Tensor] | None
+    compute_dtype: torch.dtype = torch.float32
+    batched_patch_projections: bool = False
 
 
 def _tensor_signature(tensors_dict) -> tuple | None:
@@ -59,6 +68,12 @@ class ICMLBackend:
         self._shared_identity_cache = None
         self._compiled_plan: CompiledICMLPlan | None = None
         self._compiled_assets_ref = None
+
+    def requires_target_projections(self, profile) -> bool:
+        return profile.route.get('fit_mode') != 'direct_kv_v1'
+
+    def uses_bf16_tensor_cores(self, profile) -> bool:
+        return profile.numeric_version == SPLIT_HALF_BF16_NUMERIC_VERSION
 
     def shared_identity_layers(self, assets):
         """Cache the original exact-zero residual predicate, never caller hints."""
@@ -138,8 +153,9 @@ class ICMLBackend:
         """Pre-stage Reuse matrices, Patch weights, target projections and RoPE tables on device."""
         p = assets.profile
         route = p.route
-        if p.numeric_version not in (BATCHED_NUMERIC_VERSION, NATIVE_ROPE_NUMERIC_VERSION):
+        if p.numeric_version not in COMPILED_NUMERIC_VERSIONS:
             return None
+        reuse_uses_split_half_rope(p)
         if route.get('reuse_key_space') not in ('pre_rope', 'post_rope'):
             return None
         if route.get('fit_mode') != 'xnorm_nativekv_shared_residual_mlp_v1':
@@ -160,11 +176,15 @@ class ICMLBackend:
         identity_set = frozenset(self.shared_identity_layers(assets))
         active_patch = tuple(i for i in patch if i not in identity_set)
 
+        compute_dtype = compiled_compute_dtype(p)
+        use_batched_proj = False
         if hasattr(projections, 'prepare_device'):
             projections.prepare_device(device, patch)
+        if compute_dtype == torch.bfloat16 and hasattr(projections, 'prepare_batched_kv') and patch:
+            use_batched_proj = bool(projections.prepare_batched_kv(device, patch))
         reuse_plan = compile_reuse_plan(assets, reuse, device, max_seq_len)
-        shared_plan = compile_shared_patch(assets, active_patch, device)
-        native_cpu = (p.numeric_version == NATIVE_ROPE_NUMERIC_VERSION)
+        shared_plan = compile_shared_patch(assets, active_patch, device, compute_dtype=compute_dtype)
+        native_cpu = (p.numeric_version in NATIVE_PATCH_ROPE_VERSIONS)
         patch_tables = rope_tables(p.target, max_seq_len, device, torch.bfloat16, native_cpu_init=native_cpu) if patch else None
 
         plan = CompiledICMLPlan(
@@ -180,6 +200,8 @@ class ICMLBackend:
             reuse_plan=reuse_plan,
             shared_patch_plan=shared_plan,
             patch_rope_tables=patch_tables,
+            compute_dtype=compute_dtype,
+            batched_patch_projections=use_batched_proj,
         )
         if sig is not None:
             self._compiled_assets_ref = assets
@@ -193,6 +215,7 @@ class ICMLBackend:
         if p.method_id != 'icml_reuse_patch':
             raise AssetMismatch('wrong method assets')
         check_numeric_version(p.numeric_version)
+        reuse_uses_split_half_rope(p)
         reuse = tuple(route.get('reuse_layers', ()))
         patch = tuple(route.get('patch_layers', ()))
         if len(set(reuse + patch)) != len(reuse + patch) or set(reuse + patch) != set(range(p.target.num_layers)):
@@ -217,7 +240,7 @@ class ICMLBackend:
         # Fast compiled path when explicitly pre-compiled or executing on CUDA
         if (
             (self._compiled_plan is not None or device.type == 'cuda')
-            and p.numeric_version in (BATCHED_NUMERIC_VERSION, NATIVE_ROPE_NUMERIC_VERSION)
+            and p.numeric_version in COMPILED_NUMERIC_VERSIONS
             and route['fit_mode'] == 'xnorm_nativekv_shared_residual_mlp_v1'
             and projections is not None
         ):
@@ -234,14 +257,14 @@ class ICMLBackend:
         batched = {}
         native_tables = (
             rope_tables(p.target, n, device, torch.bfloat16, native_cpu_init=True)
-            if p.numeric_version == NATIVE_ROPE_NUMERIC_VERSION and patch
+            if p.numeric_version in NATIVE_PATCH_ROPE_VERSIONS and patch
             else None
         )
-        if p.numeric_version in (BATCHED_NUMERIC_VERSION, NATIVE_ROPE_NUMERIC_VERSION):
+        if p.numeric_version in COMPILED_NUMERIC_VERSIONS:
             batched = reconstruct_layerwise(state, assets, reuse)
         if route['fit_mode'] == 'xnorm_nativekv_shared_residual_mlp_v1':
             indices = sorted(patch)
-            identity = set(self.shared_identity_layers(assets)) if p.numeric_version in (BATCHED_NUMERIC_VERSION, NATIVE_ROPE_NUMERIC_VERSION) else set()
+            identity = set(self.shared_identity_layers(assets)) if p.numeric_version in COMPILED_NUMERIC_VERSIONS else set()
             active = [i for i in indices if i not in identity]
             try:
                 shared = {i: state.hidden[(p.layer_map[i], 'attention_input')].float() for i in indices if i in identity}
@@ -252,6 +275,7 @@ class ICMLBackend:
                 predicted = shared_hidden(inputs, torch.tensor(active, device=device, dtype=torch.long), assets)
                 shared.update({i: predicted[j:j + 1] for j, i in enumerate(active)})
 
+        reuse_rope_fn = split_half_rope if reuse_uses_split_half_rope(p) else paired_rope
         for i, s in enumerate(p.layer_map):
             if i in reuse:
                 if i in batched:
@@ -259,11 +283,11 @@ class ICMLBackend:
                 else:
                     k, v = state.kv[s]
                     if route['reuse_key_space'] == 'pre_rope':
-                        k = paired_rope(k.float(), p.source, True)
+                        k = reuse_rope_fn(k.float(), p.source, True)
                     k = reconstruct(k, assets, i, 'k')
                     v = reconstruct(v, assets, i, 'v')
                     if route['reuse_key_space'] == 'pre_rope':
-                        k = paired_rope(k, p.target)
+                        k = reuse_rope_fn(k, p.target)
             else:
                 hidden = state.hidden.get((s, 'attention_input'))
                 if hidden is None:
@@ -310,12 +334,13 @@ class ICMLBackend:
         rotated_k = stacked_v = None
         if plan.patch_layers:
             shared = {}
+            patch_dtype = plan.compute_dtype
             try:
                 for i in plan.patch_layers:
                     if i in plan.identity_layers:
                         shared[i] = state.hidden[(p.layer_map[i], 'attention_input')]
                 inputs = (
-                    torch.stack([state.hidden[(p.layer_map[i], 'attention_input')][0].float() for i in plan.active_patch_layers])
+                    torch.stack([state.hidden[(p.layer_map[i], 'attention_input')][0].to(patch_dtype) for i in plan.active_patch_layers])
                     if plan.active_patch_layers else None
                 )
             except KeyError as exc:
@@ -326,15 +351,23 @@ class ICMLBackend:
                 for j, i in enumerate(plan.active_patch_layers):
                     shared[i] = predicted[j:j + 1]
 
-            raw_k = []
-            raw_v = []
-            for i in plan.patch_layers:
-                k_i, v_i = projections.project(i, shared[i])
-                raw_k.append(k_i.to(torch.bfloat16))
-                raw_v.append(v_i.to(torch.bfloat16))
+            if plan.batched_patch_projections and hasattr(projections, 'project_batched'):
+                stacked_h = torch.cat(
+                    [shared[i].to(torch.bfloat16) for i in plan.patch_layers],
+                    dim=0,
+                )
+                stacked_k, stacked_v_all = projections.project_batched(plan.patch_layers, stacked_h)
+            else:
+                raw_k = []
+                raw_v = []
+                for i in plan.patch_layers:
+                    k_i, v_i = projections.project(i, shared[i])
+                    raw_k.append(k_i.to(torch.bfloat16))
+                    raw_v.append(v_i.to(torch.bfloat16))
+                stacked_k = torch.cat(raw_k, dim=0)  # [P, H, n, D]
+                stacked_v_all = torch.cat(raw_v, dim=0) if return_packed else None
 
             # Single vectorized RoPE rotation across all P patch layers simultaneously
-            stacked_k = torch.cat(raw_k, dim=0)  # [P, H, n, D]
             cos, sin = plan.patch_rope_tables
             cos_n = cos[:, :n, :].unsqueeze(1)  # [1, 1, n, D]
             sin_n = sin[:, :n, :].unsqueeze(1)
@@ -343,10 +376,14 @@ class ICMLBackend:
             rotated_k = stacked_k * cos_n + rot_y * sin_n  # [P, H, n, D]
 
             if return_packed:
-                stacked_v = torch.cat(raw_v, dim=0)  # [P, H, n, D]
+                stacked_v = stacked_v_all
             else:
-                for j, i in enumerate(plan.patch_layers):
-                    patch_kv[i] = (rotated_k[j:j + 1], raw_v[j])
+                if stacked_v_all is not None:
+                    for j, i in enumerate(plan.patch_layers):
+                        patch_kv[i] = (rotated_k[j:j + 1], stacked_v_all[j:j + 1])
+                else:
+                    for j, i in enumerate(plan.patch_layers):
+                        patch_kv[i] = (rotated_k[j:j + 1], raw_v[j])
 
         if return_packed:
             # Allocate one versioned non-inference [L, n, H, 2*D] buffer ready for direct paged-KV scatter

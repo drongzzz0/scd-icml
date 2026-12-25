@@ -25,7 +25,14 @@ from .reuse import (
     pack_group,
     unpack_group,
 )
-from .rope import de_rope_k_torch, re_rope_k_torch, resolve_rope_specs
+from .rope import (
+    ROPE_LAYOUT_INTERLEAVED,
+    ROPE_LAYOUT_SPLIT_HALF,
+    de_rope_k_torch,
+    normalize_rope_layout,
+    re_rope_k_torch,
+    resolve_rope_specs,
+)
 from .torch_utils import require_torch, tensor_to_cpu, tensor_to_device, tensor_to_numpy
 
 
@@ -293,6 +300,7 @@ def save_reuse_weights(out_dir: str | Path, weights: ReuseWeights, extra_meta: d
         "svd_backend": str(weights.svd_backend),
         "k_de_rope": bool(weights.k_de_rope),
         "k_re_rope": bool(weights.k_re_rope),
+        "rope_layout": normalize_rope_layout(weights.rope_layout),
         "group_layers": {str(gid): list(layers) for gid, layers in (weights.group_layers or {}).items()},
     }
     if head_dim > 0 and weights.group_layers:
@@ -356,6 +364,14 @@ def load_reuse_weights(path: str | Path, *, device: str | None = "cpu", dtype: s
             rank_k=int(group_meta_by_gid.get(gid, {}).get("rank_k", rank_k)),
             rank_v=int(group_meta_by_gid.get(gid, {}).get("rank_v", rank_v)),
         )
+    k_de_rope = bool(meta.get("k_de_rope", True))
+    k_re_rope = bool(meta.get("k_re_rope", True))
+    raw_rope_layout = meta.get("rope_layout")
+    if raw_rope_layout is None:
+        # Legacy pre-fix Reuse checkpoints trained before explicit rope_layout tracking used interleaved pairs.
+        rope_layout = ROPE_LAYOUT_INTERLEAVED if (k_de_rope or k_re_rope) else ROPE_LAYOUT_SPLIT_HALF
+    else:
+        rope_layout = normalize_rope_layout(str(raw_rope_layout))
     return (
         ReuseWeights(
             group_size=int(meta["group_size"]),
@@ -371,8 +387,9 @@ def load_reuse_weights(path: str | Path, *, device: str | None = "cpu", dtype: s
             center_before_svd=bool(meta.get("center_before_svd") or xkv_meta.get("center_before_svd", False)),
             svd_backend=str(meta.get("svd_backend") or xkv_meta.get("svd_backend") or "moments_eigh"),
             max_groups=int(xkv_meta.get("max_groups") or 0),
-            k_de_rope=bool(meta.get("k_de_rope", True)),
-            k_re_rope=bool(meta.get("k_re_rope", True)),
+            k_de_rope=k_de_rope,
+            k_re_rope=k_re_rope,
+            rope_layout=rope_layout,
             translator_hidden_dim=int(shared_z_meta.get("hidden_dim") or 0),
             translator_activation=str(shared_z_meta.get("activation") or SHARED_Z_ACTIVATION_IDENTITY),
         ),
@@ -799,11 +816,12 @@ def _prepare_cache_for_method(
         hd = int(meta["head_dim"])
         for gid in range(reuse_on_device.num_groups):
             layers = group_layers_for_gid(reuse_on_device, gid)
+            reuse_layout = getattr(reuse_on_device, "rope_layout", ROPE_LAYOUT_SPLIT_HALF)
             a_k_inputs = []
             for layer in layers:
                 k_src = arrays[f"k_a.{layer}"]
                 if rope_a is not None and reuse_on_device.k_de_rope:
-                    k_src = de_rope_k_torch(k_src, rope_a)
+                    k_src = de_rope_k_torch(k_src, rope_a.with_layout(reuse_layout))
                 a_k_inputs.append(k_src)
             a_k = pack_group(a_k_inputs)
             a_v = pack_group([arrays[f"v_a.{layer}"] for layer in layers])
@@ -813,7 +831,7 @@ def _prepare_cache_for_method(
             rec_v_layers = unpack_group(rec_v, len(layers), hd, bsz, kvh, t_steps)
             for layer, rk, rv in zip(layers, rec_k_layers, rec_v_layers):
                 if rope_b is not None and reuse_on_device.k_re_rope:
-                    rk = re_rope_k_torch(rk, rope_b)
+                    rk = re_rope_k_torch(rk, rope_b.with_layout(reuse_layout))
                 decoded_reuse_k[layer] = rk
                 decoded_reuse_v[layer] = rv
 

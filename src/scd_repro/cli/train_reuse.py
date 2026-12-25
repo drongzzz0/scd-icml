@@ -22,7 +22,13 @@ from ..reuse import (
     resolve_xkv_group_config,
     train_reuse_group_from_moments_torch,
 )
-from ..rope import de_rope_k_torch, resolve_rope_specs
+from ..rope import (
+    ROPE_LAYOUT_INTERLEAVED,
+    ROPE_LAYOUT_SPLIT_HALF,
+    de_rope_k_torch,
+    normalize_rope_layout,
+    resolve_rope_specs,
+)
 from ..seed import set_global_seed
 from ..torch_utils import clear_torch_cache, configure_torch_acceleration, resolve_device, tensor_to_cpu
 from ..tracking import command_from_argv, write_manifest
@@ -39,6 +45,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--log", default="")
     p.add_argument("--train-device", default="")
+    p.add_argument(
+        "--rope-layout",
+        choices=[ROPE_LAYOUT_SPLIT_HALF, ROPE_LAYOUT_INTERLEAVED],
+        default=ROPE_LAYOUT_SPLIT_HALF,
+        help="RoPE dimension pairing layout for pre-RoPE de-rotation (default: HF-standard split_half).",
+    )
+    p.add_argument(
+        "--k-space",
+        choices=["pre_rope", "post_rope", "auto"],
+        default="pre_rope",
+        help=(
+            "Key training space: 'pre_rope' (default, applies de-RoPE/re-RoPE even when rope_a==rope_b "
+            "because R_t W != W R_t), 'post_rope' (no de-RoPE), or 'auto' (legacy: de-RoPE only when rope_a!=rope_b)."
+        ),
+    )
     add_accel_args(p)
     return p
 
@@ -51,22 +72,27 @@ def _iter_chunk_paths(pairs_dir: str):
 
 
 def _create_branch_stats(feature_dim: int, *, device: torch.device) -> dict[str, torch.Tensor]:
+    # Accumulate second-order moments in float64 to prevent catastrophic
+    # cancellation during centering (aa - N * mu * mu^T) on high-bias models
+    # such as Qwen2.5 (large k_proj.bias in early/late layers).
     return {
-        "aa": torch.zeros((feature_dim, feature_dim), device=device, dtype=torch.float32),
-        "ab": torch.zeros((feature_dim, feature_dim), device=device, dtype=torch.float32),
-        "bb": torch.zeros((feature_dim, feature_dim), device=device, dtype=torch.float32),
-        "sum_a": torch.zeros((feature_dim,), device=device, dtype=torch.float32),
-        "sum_b": torch.zeros((feature_dim,), device=device, dtype=torch.float32),
+        "aa": torch.zeros((feature_dim, feature_dim), device=device, dtype=torch.float64),
+        "ab": torch.zeros((feature_dim, feature_dim), device=device, dtype=torch.float64),
+        "bb": torch.zeros((feature_dim, feature_dim), device=device, dtype=torch.float64),
+        "sum_a": torch.zeros((feature_dim,), device=device, dtype=torch.float64),
+        "sum_b": torch.zeros((feature_dim,), device=device, dtype=torch.float64),
         "count": torch.zeros((), device=device, dtype=torch.float64),
     }
 
 
 def _accumulate_branch_stats(a_mat: torch.Tensor, b_mat: torch.Tensor, stats: dict[str, torch.Tensor]) -> None:
-    stats["aa"] += a_mat.T @ a_mat
-    stats["ab"] += a_mat.T @ b_mat
-    stats["bb"] += b_mat.T @ b_mat
-    stats["sum_a"] += a_mat.sum(dim=0)
-    stats["sum_b"] += b_mat.sum(dim=0)
+    a64 = a_mat.to(dtype=torch.float64)
+    b64 = b_mat.to(dtype=torch.float64)
+    stats["aa"] += a64.T @ a64
+    stats["ab"] += a64.T @ b64
+    stats["bb"] += b64.T @ b64
+    stats["sum_a"] += a64.sum(dim=0)
+    stats["sum_b"] += b64.sum(dim=0)
     stats["count"] += float(a_mat.shape[0])
 
 
@@ -248,8 +274,19 @@ def main() -> None:
     max_groups = int(xkv_cfg["max_groups"])
     translator_hidden_dim = int(xkv_cfg["translator_hidden_dim"])
     translator_activation = str(xkv_cfg["translator_activation"] or SHARED_Z_ACTIVATION_IDENTITY)
+    rope_layout = normalize_rope_layout(args.rope_layout)
     rope_a, rope_b = resolve_rope_specs(meta, args.models_config or None)
-    k_de_rope = not (rope_a == rope_b)
+    rope_a = rope_a.with_layout(rope_layout)
+    rope_b = rope_b.with_layout(rope_layout)
+    k_space_arg = str(getattr(args, "k_space", "pre_rope") or "pre_rope").strip().lower()
+    if k_space_arg == "pre_rope":
+        k_de_rope = True
+    elif k_space_arg == "post_rope":
+        if rope_a != rope_b:
+            raise ValueError("post_rope 模式要求 model_a 与 model_b 的 RoPE 参数一致")
+        k_de_rope = False
+    else:
+        k_de_rope = not (rope_a == rope_b)
     k_re_rope = k_de_rope
 
     num_layers = int(meta["num_layers"])
@@ -395,6 +432,7 @@ def main() -> None:
         max_groups=max_groups,
         k_de_rope=k_de_rope,
         k_re_rope=k_re_rope,
+        rope_layout=rope_layout,
         translator_hidden_dim=translator_hidden_dim,
         translator_activation=translator_activation,
     )
@@ -407,6 +445,7 @@ def main() -> None:
             "batch_size": int(meta["batch_size"]),
             "prefix_tokens": int(meta["prefix_tokens"]),
             "k_space": "raw_derope" if k_de_rope else "rope_native",
+            "rope_layout": rope_layout,
             "rope": {"model_a": rope_a.to_dict(), "model_b": rope_b.to_dict()},
             "mode": REUSE_MODE_XKV_GROUP,
             "translator": {

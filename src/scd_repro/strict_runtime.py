@@ -239,18 +239,42 @@ class TransformersRuntimeSession:
             for idx, layer in enumerate(self.layers):
                 hooks.append(layer.register_forward_pre_hook(make_residual_hook(idx)))
 
+        use_cuda_events = bool(profile_layers and self.target_device.startswith("cuda") and self.torch.cuda.is_available())
+        layer_events: list[tuple[Any, Any]] = []
         if profile_layers:
-            def make_pre_hook(layer_idx: int):
-                def _hook(_module, _args):
-                    self._synchronize()
-                    starts[layer_idx] = time.perf_counter()
-                return _hook
+            if use_cuda_events:
+                layer_events = [
+                    (self.torch.cuda.Event(enable_timing=True), self.torch.cuda.Event(enable_timing=True))
+                    for _ in self.layers
+                ]
 
-            def make_post_hook(layer_idx: int):
-                def _hook(_module, _args, _out):
-                    self._synchronize()
-                    layer_ms[layer_idx] += (time.perf_counter() - starts[layer_idx]) * 1000.0
-                return _hook
+                def make_pre_hook(layer_idx: int):
+                    start_ev = layer_events[layer_idx][0]
+
+                    def _hook(_module, _args):
+                        start_ev.record()
+
+                    return _hook
+
+                def make_post_hook(layer_idx: int):
+                    end_ev = layer_events[layer_idx][1]
+
+                    def _hook(_module, _args, _out):
+                        end_ev.record()
+
+                    return _hook
+            else:
+                def make_pre_hook(layer_idx: int):
+                    def _hook(_module, _args):
+                        starts[layer_idx] = time.perf_counter()
+
+                    return _hook
+
+                def make_post_hook(layer_idx: int):
+                    def _hook(_module, _args, _out):
+                        layer_ms[layer_idx] += (time.perf_counter() - starts[layer_idx]) * 1000.0
+
+                    return _hook
 
             for idx, layer in enumerate(self.layers):
                 hooks.append(layer.register_forward_pre_hook(make_pre_hook(idx)))
@@ -269,6 +293,8 @@ class TransformersRuntimeSession:
                 )
             self._synchronize()
             prefill_ms = (time.perf_counter() - start) * 1000.0
+            if use_cuda_events:
+                layer_ms = [float(ev_start.elapsed_time(ev_end)) for ev_start, ev_end in layer_events]
         finally:
             for hook in hooks:
                 hook.remove()
@@ -286,6 +312,17 @@ class TransformersRuntimeSession:
             vocab_size=int(logits_last.shape[-1]),
             residual_by_layer=residual_by_layer,
         )
+
+    def _eos_token_id_set(self) -> set[int]:
+        ids: set[int] = set()
+        for raw in (getattr(self.tokenizer, "eos_token_id", None), getattr(getattr(self.model, "config", None), "eos_token_id", None)):
+            if isinstance(raw, (list, tuple, set)):
+                for item in raw:
+                    if item is not None:
+                        ids.add(int(item))
+            elif raw is not None:
+                ids.add(int(raw))
+        return ids
 
     def generate_from_prefill(
         self,
@@ -312,7 +349,7 @@ class TransformersRuntimeSession:
                 max_new_tokens=max_new_tokens,
             )
 
-        eos_token_id = self.tokenizer.eos_token_id
+        eos_token_ids = self._eos_token_id_set()
         generated: list[int] = []
         attention_mask = capture.attention_mask.clone()
         past = build_dynamic_cache(self.model, capture.past_key_values)
@@ -330,7 +367,7 @@ class TransformersRuntimeSession:
             if step == 0:
                 first_decode_ms = elapsed
                 first_token_id = token
-            if eos_token_id is not None and token == int(eos_token_id):
+            if token in eos_token_ids:
                 break
             generated.append(token)
             text = extract_answer_text(self.tokenizer.decode(generated, skip_special_tokens=True))
@@ -386,7 +423,7 @@ class TransformersRuntimeSession:
         past = build_dynamic_cache(self.model, [(k.contiguous(), v.contiguous()) for k, v in cache_layers])
         last_token = prompt_input_ids[:, prefix_tokens : prefix_tokens + 1].to(self.target_device)
         attention_mask = prompt_attention_mask[:, : prefix_tokens + 1].to(self.target_device)
-        eos_token_id = self.tokenizer.eos_token_id
+        eos_token_ids = self._eos_token_id_set()
 
         self._synchronize()
         decode_start = time.perf_counter()
@@ -406,7 +443,7 @@ class TransformersRuntimeSession:
         past = out.past_key_values
         token = int(self.torch.argmax(logits, dim=-1).item())
         first_token_id: int | None = token
-        if eos_token_id is None or token != int(eos_token_id):
+        if token not in eos_token_ids:
             generated.append(token)
         else:
             text = extract_answer_text(self.tokenizer.decode(generated, skip_special_tokens=True))
@@ -428,7 +465,7 @@ class TransformersRuntimeSession:
             past = out.past_key_values
             logits = out.logits[:, -1, :].detach()
             token = int(self.torch.argmax(logits, dim=-1).item())
-            if eos_token_id is None or token != int(eos_token_id):
+            if token not in eos_token_ids:
                 generated.append(token)
             else:
                 break
@@ -1003,9 +1040,15 @@ def _decode_reuse_layers_batched_layerwise_fastpath(
     ).contiguous()
 
     if reuse_prod.k_de_rope:
+        prod_layout = getattr(reuse_prod, "rope_layout", None)
+        prod_spec = (
+            producer_session.rope_spec.with_layout(prod_layout)
+            if prod_layout is not None and hasattr(producer_session.rope_spec, "with_layout")
+            else producer_session.rope_spec
+        )
         k_layers = de_rope_k_torch(
             k_layers.reshape(num_selected_layers * bsz, kvh, prefix_tokens, hd),
-            producer_session.rope_spec,
+            prod_spec,
         ).reshape(num_selected_layers, bsz, kvh, prefix_tokens, hd).contiguous()
 
     k_mat = k_layers.reshape(num_selected_layers, flat_rows, hd)
@@ -1054,11 +1097,17 @@ def _decode_reuse_layers_batched_layerwise_fastpath(
     rebuild_timing.rebuild_decode_core_ms = (time.perf_counter() - core_start) * 1000.0
 
     if reuse_cons.k_re_rope:
+        cons_layout = getattr(reuse_cons, "rope_layout", None)
+        cons_spec = (
+            consumer_session.rope_spec.with_layout(cons_layout)
+            if cons_layout is not None and hasattr(consumer_session.rope_spec, "with_layout")
+            else consumer_session.rope_spec
+        )
         _synchronize_for_device(consumer_device)
         rerope_start = time.perf_counter()
         rec_k_layers = re_rope_k_torch(
             rec_k_layers.reshape(num_selected_layers * bsz, kvh, prefix_tokens, hd),
-            consumer_session.rope_spec,
+            cons_spec,
         ).reshape(num_selected_layers, bsz, kvh, prefix_tokens, hd).contiguous()
         _synchronize_for_device(consumer_device)
         rebuild_timing.rebuild_rerope_ms = (time.perf_counter() - rerope_start) * 1000.0
@@ -1120,11 +1169,23 @@ def _decode_reuse_layers(
     _synchronize_for_device(producer_capture.past_key_values[0][0].device)
     enc_start = time.perf_counter()
     payload_bytes = 0
+    prod_layout = getattr(reuse_prod, "rope_layout", None)
+    prod_spec = (
+        producer_session.rope_spec.with_layout(prod_layout)
+        if prod_layout is not None and hasattr(producer_session.rope_spec, "with_layout")
+        else producer_session.rope_spec
+    )
+    cons_layout = getattr(reuse_cons, "rope_layout", None)
+    cons_spec = (
+        consumer_session.rope_spec.with_layout(cons_layout)
+        if cons_layout is not None and hasattr(consumer_session.rope_spec, "with_layout")
+        else consumer_session.rope_spec
+    )
     for gid in selected_gids:
         layers = group_layers_for_gid(reuse_prod, gid)
         a_k = pack_group([
             (
-                de_rope_k_torch(_slice_prefix_tensor(producer_capture.past_key_values[layer][0], prefix_tokens), producer_session.rope_spec)
+                de_rope_k_torch(_slice_prefix_tensor(producer_capture.past_key_values[layer][0], prefix_tokens), prod_spec)
                 if reuse_prod.k_de_rope
                 else _slice_prefix_tensor(producer_capture.past_key_values[layer][0], prefix_tokens)
             ).to(dtype=t.float32)
@@ -1166,7 +1227,7 @@ def _decode_reuse_layers(
             if reuse_cons.k_re_rope:
                 _synchronize_for_device(consumer_device)
                 rerope_start = time.perf_counter()
-                rk = re_rope_k_torch(rk_raw, consumer_session.rope_spec)
+                rk = re_rope_k_torch(rk_raw, cons_spec)
                 _synchronize_for_device(consumer_device)
                 rebuild_timing.rebuild_rerope_ms += (time.perf_counter() - rerope_start) * 1000.0
             _synchronize_for_device(consumer_device)

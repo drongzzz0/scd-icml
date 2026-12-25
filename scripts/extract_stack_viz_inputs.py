@@ -262,6 +262,8 @@ def extract_arrays(args: argparse.Namespace) -> tuple[int, list[int], np.ndarray
     reuse = move_reuse_weights(reuse_cpu, str(args.device), dtype=str(args.dtype), cpu_fallback=True)
     rope_source = reuse_meta if isinstance(reuse_meta.get("rope"), dict) else meta
     rope_a, rope_b = resolve_rope_specs(rope_source, None)
+    reuse_rope_a = rope_a.with_layout(reuse.rope_layout) if hasattr(rope_a, "with_layout") else rope_a
+    reuse_rope_b = rope_b.with_layout(reuse.rope_layout) if hasattr(rope_b, "with_layout") else rope_b
 
     bundle = load_first_chunk(pairs_dir, int(args.chunk_index), device=str(args.device), dtype=str(args.dtype))
     arrays = bundle.arrays
@@ -281,7 +283,16 @@ def extract_arrays(args: argparse.Namespace) -> tuple[int, list[int], np.ndarray
     if gid is None:
         raise RuntimeError(f"cannot locate reuse group for layer {layer}")
 
-    a_k = pack_group([de_rope_k_torch(arrays[f"k_a.{item}"], rope_a).to(dtype=torch.float32) for item in group_layers])
+    a_k = pack_group(
+        [
+            (
+                de_rope_k_torch(arrays[f"k_a.{item}"], reuse_rope_a)
+                if getattr(reuse, "k_de_rope", True)
+                else arrays[f"k_a.{item}"]
+            ).to(dtype=torch.float32)
+            for item in group_layers
+        ]
+    )
     a_v = pack_group([arrays[f"v_a.{item}"].to(dtype=torch.float32) for item in group_layers])
     with torch.no_grad():
         z_k, z_v = encode_group(a_k, a_v, reuse.weights[int(gid)])
@@ -289,7 +300,7 @@ def extract_arrays(args: argparse.Namespace) -> tuple[int, list[int], np.ndarray
     k_layers_raw = unpack_group(k_hat_raw, len(group_layers), head_dim, batch_size, num_key_value_heads, prefix_tokens)
     v_layers = unpack_group(v_hat, len(group_layers), head_dim, batch_size, num_key_value_heads, prefix_tokens)
     layer_offset = group_layers.index(layer)
-    k_trans = re_rope_k_torch(k_layers_raw[layer_offset], rope_b)
+    k_trans = re_rope_k_torch(k_layers_raw[layer_offset], reuse_rope_b) if getattr(reuse, "k_re_rope", True) else k_layers_raw[layer_offset]
     v_trans = v_layers[layer_offset]
 
     source = flatten_kv_for_plot(arrays[f"k_a.{layer}"], arrays[f"v_a.{layer}"], num_key_value_heads=num_key_value_heads, head_dim=head_dim)

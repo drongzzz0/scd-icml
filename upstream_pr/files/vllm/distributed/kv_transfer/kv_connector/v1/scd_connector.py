@@ -11,7 +11,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
 )
-from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -23,22 +22,21 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
-logger = init_logger(__name__)
-
 
 class SCDConnectorV1(KVConnectorBase_V1):
     """V1 KV Connector for Semantic Cache Distillation (SCD) cross-model KV transfer.
 
-    SCD converts prefix activations/KV from a lightweight producer model into
-    target-model paged KV cache blocks via hybrid layerwise Reuse + learned
-    residual Patch projections, supporting file-store, preloaded, and
-    same-worker GPU-resident transport modes without modifying target model
-    weights or disabling CUDA graphs.
+    SCD converts prefix activations/KV from a producer model into target-model
+    paged KV cache blocks for both same-scale cross-RoPE/base-to-instruct pairs
+    (``icml_reuse_patch``: layerwise Reuse + learned residual Patch) and
+    heterogeneous small-to-large pairs (``scale_kv_v1``: SCALE-KV), supporting
+    file-store, preloaded, and same-worker GPU-resident transport modes across
+    4D/5D KV cache layouts without disabling CUDA graphs.
 
     Installation:
         Install the external ``scd-icml`` runtime package::
 
-            pip install scd-icml
+            pip install "git+https://github.com/drongzzz0/scd-icml.git"
 
     Configuration:
         Pass ``kv_connector="SCDConnectorV1"`` via ``--kv-transfer-config``::
@@ -84,6 +82,11 @@ class SCDConnectorV1(KVConnectorBase_V1):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         self._scd_connector.register_kv_caches(kv_caches)
 
+    def unregister_kv_caches(self) -> None:
+        method = getattr(self._scd_connector, "unregister_kv_caches", None)
+        if callable(method):
+            method()
+
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)
         self._scd_connector.bind_connector_metadata(connector_metadata)
@@ -105,9 +108,7 @@ class SCDConnectorV1(KVConnectorBase_V1):
         attn_metadata: "AttentionMetadata",
         **kwargs: Any,
     ) -> None:
-        self._scd_connector.save_kv_layer(
-            layer_name, kv_layer, attn_metadata, **kwargs
-        )
+        self._scd_connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
 
     def wait_for_save(self) -> None:
         self._scd_connector.wait_for_save()
@@ -116,6 +117,12 @@ class SCDConnectorV1(KVConnectorBase_V1):
         self, finished_req_ids: set[str]
     ) -> tuple[set[str] | None, set[str] | None]:
         return self._scd_connector.get_finished(finished_req_ids)
+
+    def get_transfer_results(self, finished_req_ids: set[str]) -> Any:
+        method = getattr(self._scd_connector, "get_transfer_results", None)
+        if callable(method):
+            return method(finished_req_ids)
+        return super().get_transfer_results(finished_req_ids)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         method = getattr(self._scd_connector, "get_block_ids_with_load_errors", None)

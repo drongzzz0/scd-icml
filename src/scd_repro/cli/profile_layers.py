@@ -210,16 +210,27 @@ def _accumulate_reuse_groups_with_retry(
     depth: int = 0,
 ) -> None:
     try:
+        reuse_rope_a = rope_a.with_layout(reuse.rope_layout) if hasattr(rope_a, "with_layout") else rope_a
+        reuse_rope_b = rope_b.with_layout(reuse.rope_layout) if hasattr(rope_b, "with_layout") else rope_b
         for gid in gids:
             layers = group_layers_for_gid(reuse, gid)
-            a_k = pack_group([de_rope_k_torch(arrays[f"k_a.{layer}"], rope_a).to(dtype=torch.float32) for layer in layers])
+            a_k = pack_group(
+                [
+                    (
+                        de_rope_k_torch(arrays[f"k_a.{layer}"], reuse_rope_a)
+                        if getattr(reuse, "k_de_rope", True)
+                        else arrays[f"k_a.{layer}"]
+                    ).to(dtype=torch.float32)
+                    for layer in layers
+                ]
+            )
             a_v = pack_group([arrays[f"v_a.{layer}"].to(dtype=torch.float32) for layer in layers])
             z_k, z_v = encode_group(a_k, a_v, reuse.weights[gid])
             k_hat_raw, v_hat = decode_group(z_k, z_v, reuse.weights[gid])
             k_layers_raw = unpack_group(k_hat_raw, len(layers), hd, bsz, kvh, t_steps)
             v_layers = unpack_group(v_hat, len(layers), hd, bsz, kvh, t_steps)
             for layer, rk_raw, rv in zip(layers, k_layers_raw, v_layers):
-                rk = re_rope_k_torch(rk_raw, rope_b)
+                rk = re_rope_k_torch(rk_raw, reuse_rope_b) if getattr(reuse, "k_re_rope", True) else rk_raw
                 rk = _align_tensor(rk, device=device, dtype=torch.float32)
                 rv = _align_tensor(rv, device=device, dtype=torch.float32)
                 kb = _align_tensor(arrays[f"k_b.{layer}"], device=device, dtype=rk.dtype)

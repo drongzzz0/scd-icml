@@ -94,19 +94,23 @@ def _sync_state(state):
 
 
 def prepare(profile, prefix, assets, store, *, source_state=None, source_provider=None, full_prompt_ids=None):
+    from .contracts.types import SUPPORTED_METHOD_IDS
+    from .methods import get_backend
+
     if assets.profile != profile:
         raise IdentityMismatch('assets profile differs')
-    if profile.method_id != 'icml_reuse_patch' or profile.reader.kind != 'none':
-        raise UnsupportedProfile('SCD-ICML prepare requires method_id="icml_reuse_patch" and reader.kind="none"')
+    if profile.method_id not in SUPPORTED_METHOD_IDS:
+        raise UnsupportedProfile(f'unsupported method_id: {profile.method_id!r}')
+    if profile.method_id == 'icml_reuse_patch' and profile.reader.kind != 'none':
+        raise UnsupportedProfile('SCD-ICML prepare requires reader.kind="none"')
     if full_prompt_ids is not None and source_state is not None:
-        raise UnsupportedProfile('full-prompt source capture requires a fresh ICML provider path')
+        raise UnsupportedProfile('full-prompt source capture requires a fresh provider path')
     if full_prompt_ids is not None:
         full_prompt_ids = tokens(full_prompt_ids)
 
-    from .methods.icml.backend import ICMLBackend
     from .providers.hf.projections import TargetProjectionProvider
 
-    backend = ICMLBackend()
+    backend = get_backend(profile.method_id)
     load_ms = source_ms = 0.0
     if source_state is None:
         if source_provider is None:
@@ -130,7 +134,7 @@ def prepare(profile, prefix, assets, store, *, source_state=None, source_provide
     started = time.perf_counter()
     projections = (
         TargetProjectionProvider.from_assets(assets)
-        if profile.route.get('fit_mode') != 'direct_kv_v1'
+        if backend.requires_target_projections(profile)
         else None
     )
     kv = backend.convert(source_state, assets, projections)
@@ -162,10 +166,12 @@ class VLLMConsumer:
     """File-store vLLM V1 consumer using SCDConnectorV1."""
 
     def __init__(self, store, engine_config, profile, reader_package=None, *, reader_packages=()):
-        if profile.method_id != 'icml_reuse_patch' or profile.reader.kind != 'none':
-            raise UnsupportedProfile('SCD-ICML VLLMConsumer requires icml_reuse_patch with reader="none"')
+        from .contracts.types import SUPPORTED_METHOD_IDS
+
+        if profile.method_id not in SUPPORTED_METHOD_IDS or profile.reader.kind != 'none':
+            raise UnsupportedProfile(f'VLLMConsumer supports {SUPPORTED_METHOD_IDS} with reader="none"')
         if reader_package is not None or reader_packages:
-            raise ReaderMismatch('unexpected reader package for SCD-ICML')
+            raise ReaderMismatch('unexpected reader package for reader.kind="none"')
 
         from scd_vllm.capability import ensure_sampler_jit_safe, installed_commit
         from scd_vllm.connector import ConnectorCoordinator

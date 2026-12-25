@@ -26,7 +26,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dtype", default="bfloat16")
     p.add_argument("--token-keep-ratio", type=float, default=0.75)
     p.add_argument("--head-dim-rank", type=int, default=96)
-    p.add_argument("--stack-rank", type=int, default=1)
+    p.add_argument(
+        "--stack-rank",
+        type=int,
+        default=2,
+        help="Tucker rank along the length-2 [K, V] stack mode (2 preserves K/V independence; 1 forces K proportional to V).",
+    )
     return p
 
 

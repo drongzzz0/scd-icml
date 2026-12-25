@@ -219,16 +219,21 @@ class SCDConnectorV1(EventConnectorMixin, RegisteredKVMixin, KVConnectorBase_V1)
         if data is None:
             return 0, False
         admission = admission_from_data(data)
+        p = self.core.profile
+        lora_req = getattr(request, 'lora_request', None)
+        lora_mismatch = (
+            (p.reader.kind == 'none' and lora_req is not None)
+            or (p.reader.kind == 'vllm_lora' and lora_req is None)
+        )
         if (getattr(request, 'prompt_embeds', None) is not None
                 or getattr(request, 'prompt_is_token_ids', None) is not None
                 or getattr(request, 'mm_features', None)
-                or getattr(request, 'lora_request', None) is not None
+                or lora_mismatch
                 or getattr(request, 'resumable', False)):
-            raise UnsupportedProfile('file imports require non-resumable token-only requests')
+            raise UnsupportedProfile('file imports require non-resumable token-only requests matching reader contract')
         prompt = getattr(request, 'prompt_token_ids', None)
         if prompt is None:
             raise IdentityMismatch('scheduled prompt tokens required')
-        p = self.core.profile
         prefix = PrefixContract(
             tuple(prompt[:admission.plan.original_prefix_tokens]),
             0,

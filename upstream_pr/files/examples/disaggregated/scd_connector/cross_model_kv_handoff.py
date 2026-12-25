@@ -16,9 +16,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--profile", required=True, help="Path to SCD profile JSON")
     parser.add_argument("--assets", required=True, help="Path to imported SCD assets")
     parser.add_argument("--target-model", required=True, help="Target model path")
-    parser.add_argument("--target-manifest", required=True, help="Target model manifest JSON")
-    parser.add_argument("--prefix-ids", required=True, help="JSON list of prefix token IDs")
-    parser.add_argument("--prompt-ids", required=True, help="JSON list of full prompt token IDs")
+    parser.add_argument(
+        "--target-manifest", required=True, help="Target model manifest JSON"
+    )
+    parser.add_argument(
+        "--prefix-ids", required=True, help="JSON list of prefix token IDs"
+    )
+    parser.add_argument(
+        "--prompt-ids", required=True, help="JSON list of full prompt token IDs"
+    )
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument(
         "--enforce-eager",
@@ -33,7 +39,9 @@ def main() -> None:
     from scd_runtime.resident_runner import GPUResidentConsumer
 
     args = parse_args()
-    profile = profile_from_dict(json.loads(Path(args.profile).read_text(encoding="utf-8")))
+    profile = profile_from_dict(
+        json.loads(Path(args.profile).read_text(encoding="utf-8"))
+    )
     prefix_ids = tuple(json.loads(Path(args.prefix_ids).read_text(encoding="utf-8")))
     prompt_ids = tuple(json.loads(Path(args.prompt_ids).read_text(encoding="utf-8")))
 
@@ -61,7 +69,9 @@ def main() -> None:
             {"max_new_tokens": args.max_new_tokens, "temperature": 0.0},
             mode="E",
             import_policy="fullprefix",
-            full_prompt_ids=prompt_ids if len(prompt_ids) == len(prefix_ids) + 1 else None,
+            full_prompt_ids=prompt_ids
+            if len(prompt_ids) == len(prefix_ids) + 1
+            else None,
         )
         print(
             json.dumps(

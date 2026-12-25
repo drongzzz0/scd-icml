@@ -7,6 +7,7 @@ and unmodified vLLM installs auto-register ``SCDConnectorV1`` via ``vllm.general
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 try:
@@ -58,6 +59,12 @@ class SCDConnectorV1Impl(KVConnectorBase_V1):  # type: ignore[misc]
         kv_cache_config: Any = None,
         parent: Any = None,
     ) -> None:
+        if KVConnectorBase_V1 is not object:
+            super().__init__(
+                vllm_config=vllm_config,
+                role=role,
+                kv_cache_config=kv_cache_config,
+            )
         extra = getattr(vllm_config, 'kv_transfer_config', None)
         self.mode = _resolve_mode(extra)
         self._parent = parent
@@ -78,13 +85,22 @@ class SCDConnectorV1Impl(KVConnectorBase_V1):  # type: ignore[misc]
     def register_kv_caches(self, kv_caches: Any) -> None:
         return self._impl.register_kv_caches(kv_caches)
 
+    def unregister_kv_caches(self) -> None:
+        method = getattr(self._impl, 'unregister_kv_caches', None)
+        if callable(method):
+            method()
+
     def bind_connector_metadata(self, connector_metadata: Any) -> None:
+        if KVConnectorBase_V1 is not object and hasattr(super(), 'bind_connector_metadata'):
+            super().bind_connector_metadata(connector_metadata)
         if hasattr(self._impl, 'bind_connector_metadata'):
             self._impl.bind_connector_metadata(connector_metadata)
 
     def clear_connector_metadata(self) -> None:
         if hasattr(self._impl, 'clear_connector_metadata'):
             self._impl.clear_connector_metadata()
+        if KVConnectorBase_V1 is not object and hasattr(super(), 'clear_connector_metadata'):
+            super().clear_connector_metadata()
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         return self._impl.start_load_kv(forward_context, **kwargs)
@@ -99,9 +115,24 @@ class SCDConnectorV1Impl(KVConnectorBase_V1):  # type: ignore[misc]
         return self._impl.wait_for_save()
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str] | None, set[str] | None]:
-        if hasattr(self._impl, 'get_finished'):
-            return self._impl.get_finished(finished_req_ids)
+        method = getattr(self._impl, 'get_finished', None)
+        if callable(method):
+            return method(finished_req_ids)
         return None, None
+
+    def get_transfer_results(self, finished_req_ids: set[str]) -> Any:
+        method = getattr(self._impl, 'get_transfer_results', None)
+        if callable(method):
+            return method(finished_req_ids)
+        if KVConnectorBase_V1 is not object and hasattr(super(), 'get_transfer_results'):
+            return super().get_transfer_results(finished_req_ids)
+        return None
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        method = getattr(self._impl, 'get_block_ids_with_load_errors', None)
+        if callable(method):
+            return method()
+        return set()
 
     def get_num_new_matched_tokens(self, request: Any, num_computed_tokens: int) -> tuple[int | None, bool]:
         return self._impl.get_num_new_matched_tokens(request, num_computed_tokens)
@@ -112,10 +143,26 @@ class SCDConnectorV1Impl(KVConnectorBase_V1):  # type: ignore[misc]
     def build_connector_meta(self, scheduler_output: Any) -> Any:
         return self._impl.build_connector_meta(scheduler_output)
 
+    def update_connector_output(self, connector_output: Any) -> None:
+        method = getattr(self._impl, 'update_connector_output', None)
+        if callable(method):
+            method(connector_output)
+
     def request_finished(self, request: Any, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
-        if hasattr(self._impl, 'request_finished'):
-            return self._impl.request_finished(request, block_ids)
+        method = getattr(self._impl, 'request_finished', None)
+        if callable(method):
+            return method(request, block_ids)
         return False, None
+
+    def take_events(self) -> Iterable[Any]:
+        method = getattr(self._impl, 'take_events', None)
+        if callable(method):
+            yield from method()
+
+    def shutdown(self) -> None:
+        method = getattr(self._impl, 'shutdown', None)
+        if callable(method):
+            method()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._impl, name)

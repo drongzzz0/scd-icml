@@ -63,10 +63,12 @@ class GPUResidentConsumer:
         reader_packages=(),
         enable_output_completion: bool = False,
     ):
-        if profile.method_id != 'icml_reuse_patch' or profile.reader.kind != 'none':
-            raise UnsupportedProfile('GPUResidentConsumer supports SCD-ICML (icml_reuse_patch, reader="none")')
+        from .contracts.types import SUPPORTED_METHOD_IDS
+
+        if profile.method_id not in SUPPORTED_METHOD_IDS or profile.reader.kind != 'none':
+            raise UnsupportedProfile(f'GPUResidentConsumer supports {SUPPORTED_METHOD_IDS} with reader="none"')
         if reader_package is not None or reader_packages:
-            raise ReaderMismatch('unexpected LoRA reader package for SCD-ICML')
+            raise ReaderMismatch('unexpected LoRA reader package for reader.kind="none"')
 
         from scd_vllm.capability import ensure_sampler_jit_safe, installed_commit
         from .providers.hf.loading import verify_model
@@ -81,6 +83,10 @@ class GPUResidentConsumer:
         source_attn_impl = config.pop('source_attn_implementation', None)
         source_fast_mask = bool(config.pop('source_fast_causal_mask', False))
         self.stream_ordered_prepare = bool(config.pop('stream_ordered_prepare', True))
+        configure_timeout = float(config.pop('configure_timeout_sec', 600.0))
+        if not math.isfinite(configure_timeout) or configure_timeout <= 0:
+            raise UnsupportedProfile('configure_timeout_sec must be a positive finite number')
+        self._configure_timeout_sec = configure_timeout
         self._use_fused_batch_rpc = True
 
         commit = installed_commit(strict_commit_pin=strict_pin)
@@ -221,6 +227,7 @@ class GPUResidentConsumer:
         try:
             self.setup_receipt = self._rpc(
                 'scd_gpu_configure',
+                _timeout=self._configure_timeout_sec,
                 session_id=self.session_id,
                 profile_data=to_data(profile),
                 assets_root=str(assets_root),
@@ -263,11 +270,11 @@ class GPUResidentConsumer:
         deadline = getattr(self, '_request_deadline', None)
         return 120.0 if deadline is None else min(120.0, deadline - time.perf_counter())
 
-    def _rpc(self, method: str, **kwargs):
+    def _rpc(self, method: str, _timeout: float | None = None, **kwargs):
         if self._closed:
             raise RuntimeError('resident client is closed; recreate engine')
         try:
-            seconds = self._remaining()
+            seconds = self._remaining() if _timeout is None else float(_timeout)
             deadline = time.perf_counter() + seconds
             with self._deadline_factory(seconds):
                 results = self.engine.collective_rpc(method, timeout=seconds, kwargs=kwargs)

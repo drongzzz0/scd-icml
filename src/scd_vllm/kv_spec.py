@@ -108,6 +108,16 @@ def _infer_head_dim(cfg: Any, hidden_size: int, num_attention_heads: int) -> int
     return 0
 
 
+def _extract_rope_theta_and_scaling(cfg: Any) -> tuple[float | None, dict[str, Any] | None]:
+    rope_params = _get_attr_any(cfg, ("rope_parameters",), None)
+    rope_scaling = _get_attr_any(cfg, ("rope_scaling",), None)
+    theta = _optional_float(_get_attr_any(cfg, ("rope_theta",), None))
+    if theta is None and isinstance(rope_params, dict):
+        theta = _optional_float(rope_params.get("rope_theta"))
+    scaling = rope_scaling if isinstance(rope_scaling, dict) else (rope_params if isinstance(rope_params, dict) else None)
+    return theta, scaling
+
+
 def kv_spec_from_hf_config(model_id_or_path: str, dtype: str) -> KVSpec:
     """Read an HF config without loading model weights."""
 
@@ -123,6 +133,7 @@ def kv_spec_from_hf_config(model_id_or_path: str, dtype: str) -> KVSpec:
     num_kv_heads = _infer_num_kv_heads(cfg, num_attention_heads)
     head_dim = _infer_head_dim(cfg, hidden_size, num_attention_heads)
     tokenizer_id = str(_get_attr_any(cfg, ("tokenizer_class",), None) or model_id_or_path)
+    rope_theta, rope_scaling = _extract_rope_theta_and_scaling(cfg)
     return KVSpec(
         model_id=str(model_id_or_path),
         tokenizer_id=tokenizer_id,
@@ -133,10 +144,8 @@ def kv_spec_from_hf_config(model_id_or_path: str, dtype: str) -> KVSpec:
         hidden_size=hidden_size,
         dtype=str(dtype),
         max_position_embeddings=_optional_int(_get_attr_any(cfg, ("max_position_embeddings",), None)),
-        rope_theta=_optional_float(_get_attr_any(cfg, ("rope_theta",), None)),
-        rope_scaling=_get_attr_any(cfg, ("rope_scaling",), None)
-        if isinstance(_get_attr_any(cfg, ("rope_scaling",), None), dict)
-        else None,
+        rope_theta=rope_theta,
+        rope_scaling=rope_scaling,
         kv_layout="hf_contiguous",
     )
 
@@ -166,6 +175,7 @@ def kv_spec_from_vllm_runtime(llm_or_engine: Any) -> KVSpec:
     model_id = str(_get_attr_any(cfg, ("model", "model_id", "model_path"), "") or "")
     dtype = str(_get_attr_any(cfg, ("dtype",), "") or "")
     block_size = _optional_int(_get_attr_any(cfg, ("block_size",), None))
+    rope_theta, rope_scaling = _extract_rope_theta_and_scaling(hf_cfg)
     return KVSpec(
         model_id=model_id,
         tokenizer_id=str(_get_attr_any(cfg, ("tokenizer",), model_id) or model_id),
@@ -176,10 +186,8 @@ def kv_spec_from_vllm_runtime(llm_or_engine: Any) -> KVSpec:
         hidden_size=hidden_size,
         dtype=dtype,
         max_position_embeddings=_optional_int(_get_attr_any(hf_cfg, ("max_position_embeddings",), None)),
-        rope_theta=_optional_float(_get_attr_any(hf_cfg, ("rope_theta",), None)),
-        rope_scaling=_get_attr_any(hf_cfg, ("rope_scaling",), None)
-        if isinstance(_get_attr_any(hf_cfg, ("rope_scaling",), None), dict)
-        else None,
+        rope_theta=rope_theta,
+        rope_scaling=rope_scaling,
         block_size=block_size,
         vllm_version=vllm_version,
         attention_backend=_optional_str(_get_attr_any(cfg, ("attention_backend",), None)),

@@ -62,18 +62,23 @@ def import_legacy(profile_id, inputs, destination, *, trusted_legacy):
 
     metadata['input_sha256'] = hashes
     if metadata.get('legacy_format'):
-        from .formats import normalize_icml
-        if metadata['legacy_format'] != 'icml_banks':
-            raise AssetMismatch('unknown legacy format; expected icml_banks')
-        tensors, metadata = normalize_icml(raw, profile, metadata)
-        from ..providers.hf.loading import verify_model
-        from ..providers.hf.projections import extract_projection_tensors
-        target = metadata.get('models', {}).get('target')
-        if not target:
-            raise MissingAsset('target model metadata needed for native Patch projections')
-        root = verify_model(target['root'], target['manifest'], profile.target)
-        tensors.update(extract_projection_tensors(root, profile.route['patch_layers']))
-        metadata['projection_model_sha256'] = profile.target.manifest_sha256
+        legacy_fmt = metadata['legacy_format']
+        if legacy_fmt == 'icml_banks':
+            from .formats import normalize_icml
+            tensors, metadata = normalize_icml(raw, profile, metadata)
+            from ..providers.hf.loading import verify_model
+            from ..providers.hf.projections import extract_projection_tensors
+            target = metadata.get('models', {}).get('target')
+            if not target:
+                raise MissingAsset('target model metadata needed for native Patch projections')
+            root = verify_model(target['root'], target['manifest'], profile.target)
+            tensors.update(extract_projection_tensors(root, profile.route['patch_layers']))
+            metadata['projection_model_sha256'] = profile.target.manifest_sha256
+        elif legacy_fmt == 'scale_kv_v1':
+            from .formats import normalize_scale_kv
+            tensors, metadata = normalize_scale_kv(raw, profile, metadata)
+        else:
+            raise AssetMismatch('unknown legacy format; expected icml_banks or scale_kv_v1')
 
     if not tensors:
         raise MissingAsset('no tensors imported')

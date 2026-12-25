@@ -1809,12 +1809,14 @@ def train_xnorm_nativekv_shared_residual_patch(
     wk_by_layer: dict[int, torch.Tensor] = {}
     wv_by_layer: dict[int, torch.Tensor] = {}
 
+    save_linear_diagnostics = bool(patch_cfg.get("save_linear_diagnostics", False))
     for layer in selected:
         wk, wv, _pk, _pv, _pkv = solve_direct_kv_from_stats_torch(direct_stats_by_layer[int(layer)], ridge_lambda=ridge_lambda)
         wk_by_layer[int(layer)] = wk.to(device=device, dtype=torch.float32)
         wv_by_layer[int(layer)] = wv.to(device=device, dtype=torch.float32)
-        out_arrays[f"direct_wk.{int(layer)}"] = wk.detach().to(device="cpu", dtype=torch.float32).contiguous()
-        out_arrays[f"direct_wv.{int(layer)}"] = wv.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if save_linear_diagnostics:
+            out_arrays[f"direct_wk.{int(layer)}"] = wk.detach().to(device="cpu", dtype=torch.float32).contiguous()
+            out_arrays[f"direct_wv.{int(layer)}"] = wv.detach().to(device="cpu", dtype=torch.float32).contiguous()
 
     del direct_stats_by_layer
     clear_torch_cache()

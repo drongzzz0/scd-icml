@@ -15,24 +15,27 @@ from scd_runtime.errors import UnsupportedProfile
 
 
 def ensure_sampler_jit_safe() -> bool:
-    """Auto-disable FlashInfer JIT top-p/top-k sampler when neither flashinfer_cubin nor ninja+nvcc is available.
-
-    Prevents EngineCore warmup_kernels() from crashing with ``FileNotFoundError: 'ninja'``
-    when ``enforce_eager=False`` is used in environments without a JIT C++/CUDA build toolchain.
+    """Auto-disable FlashInfer JIT top-p/top-k sampler when ninja+nvcc is absent,
+    and switch vLLM worker multiprocessing to 'spawn' if CUDA is already initialized.
     """
-    if 'VLLM_USE_FLASHINFER_SAMPLER' in os.environ:
-        return False
-    if importlib.util.find_spec('flashinfer') is None:
-        return False
-    if importlib.util.find_spec('flashinfer_cubin') is not None:
-        return False
-    has_ninja = shutil.which('ninja') is not None
-    cuda_home = os.environ.get('CUDA_HOME') or os.environ.get('CUDA_PATH') or '/usr/local/cuda'
-    has_nvcc = shutil.which('nvcc') is not None or (Path(cuda_home) / 'bin' / 'nvcc').is_file()
-    if not (has_ninja and has_nvcc):
-        os.environ['VLLM_USE_FLASHINFER_SAMPLER'] = '0'
-        return True
-    return False
+    changed = False
+    if (
+        'VLLM_USE_FLASHINFER_SAMPLER' not in os.environ
+        and importlib.util.find_spec('flashinfer') is not None
+        and importlib.util.find_spec('flashinfer_cubin') is None
+    ):
+        has_ninja = shutil.which('ninja') is not None
+        cuda_home = os.environ.get('CUDA_HOME') or os.environ.get('CUDA_PATH') or '/usr/local/cuda'
+        has_nvcc = shutil.which('nvcc') is not None or (Path(cuda_home) / 'bin' / 'nvcc').is_file()
+        if not (has_ninja and has_nvcc):
+            os.environ['VLLM_USE_FLASHINFER_SAMPLER'] = '0'
+            changed = True
+    if 'VLLM_WORKER_MULTIPROC_METHOD' not in os.environ:
+        import sys
+        if 'torch' in sys.modules:
+            os.environ['VLLM_WORKER_MULTIPROC_METHOD'] = 'spawn'
+            changed = True
+    return changed
 
 
 def installed_commit(*, strict_commit_pin: bool = False, strict: bool | None = None) -> str:
@@ -107,6 +110,8 @@ def inspect_engine(config, cache_config, *, strict_commit_pin: bool = False) -> 
     spec = groups[0].kv_cache_spec
     hf = config.model_config.hf_config
     window = getattr(hf, 'sliding_window', None)
+    if getattr(hf, 'use_sliding_window', None) is False:
+        window = None
     layers = getattr(hf, 'layer_types', None) or [
         ('sliding_attention' if window is not None else 'full_attention')
     ] * hf.num_hidden_layers

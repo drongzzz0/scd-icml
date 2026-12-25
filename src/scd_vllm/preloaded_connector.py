@@ -14,6 +14,8 @@ from typing import Any
 
 _IMPORT_ERROR: Exception | None = None
 _CONNECTOR_INSTANCES: weakref.WeakSet[Any] = weakref.WeakSet()
+# Linux 6.11 FOLL_PIN guardrail: never single-shot pin host buffers larger than 256 MiB.
+_MAX_PIN_MEMORY_BYTES = 256 * 1024 * 1024
 
 try:
     safetensors_torch = importlib.import_module("safetensors.torch")
@@ -66,6 +68,8 @@ class SCDPreloadedConnector(ExampleConnector):
             self._kv_transfer_config.get_from_extra_config("max_cache_bytes", 2 * 1024**3)
         )
         self._scd_tensor_cache: OrderedDict[str, Any] = OrderedDict()
+        self._scd_filename_cache: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+        self._scd_max_filename_cache = 4096
         self._scd_cached_bytes = 0
         self._scd_cache_hits = 0
         self._scd_cache_misses = 0
@@ -74,8 +78,48 @@ class SCDPreloadedConnector(ExampleConnector):
         if self._scd_stats_dir:
             atexit.register(self._write_scd_stats, True)
 
+    def shutdown(self) -> None:
+        if self._scd_stats_dir:
+            self._write_scd_stats(True)
+        self._scd_tensor_cache.clear()
+        self._scd_filename_cache.clear()
+        self._scd_cached_bytes = 0
+
+    def _resolve_cached_filename(self, layer_name: str, token_ids: Any, mm_hashes: Any) -> str:
+        tok_key = token_ids.tobytes() if hasattr(token_ids, "tobytes") else tuple(token_ids)
+        mm_key = tuple(mm_hashes) if mm_hashes else ()
+        key = (layer_name, tok_key, mm_key)
+        cached = self._scd_filename_cache.get(key)
+        if cached is not None:
+            self._scd_filename_cache.move_to_end(key)
+            return cached
+        filename = self._generate_filename_debug(layer_name, token_ids, mm_hashes)
+        if len(self._scd_filename_cache) >= self._scd_max_filename_cache:
+            self._scd_filename_cache.popitem(last=False)
+        self._scd_filename_cache[key] = filename
+        return filename
+
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
         """Load cached KV tensors into vLLM's paged KV buffer."""
+        import torch
+
+        def _cpu_block_ids_if_full_sequential(slot_mapping: Any, block_size: int) -> list[int] | None:
+            if not isinstance(slot_mapping, torch.Tensor) or slot_mapping.device.type != "cpu" or slot_mapping.ndim != 1:
+                return None
+            n = int(slot_mapping.numel())
+            if n == 0 or n % block_size != 0:
+                return None
+            vals = slot_mapping.tolist()
+            block_ids: list[int] = []
+            for base in range(0, n, block_size):
+                first = vals[base]
+                if first < 0 or first % block_size != 0:
+                    return None
+                for off in range(1, block_size):
+                    if vals[base + off] != first + off:
+                        return None
+                block_ids.append(first // block_size)
+            return block_ids
 
         def inject_kv_into_layer(
             dst_kv_cache_layer: Any,
@@ -90,14 +134,40 @@ class SCDPreloadedConnector(ExampleConnector):
                 dst_kv_cache_layer = dst_kv_cache_layer.reshape(num_pages * page_size, -1)
                 dst_kv_cache_layer[slot_mapping, ...] = src_kv_cache
             elif isinstance(attn_metadata, TritonAttentionMetadata):
-                block_idxs = slot_mapping // self._block_size
-                offsets = slot_mapping % self._block_size
-                dst_kv_cache_layer[block_idxs, :, offsets] = src_kv_cache
+                blk_ids = _cpu_block_ids_if_full_sequential(slot_mapping, self._block_size)
+                if (
+                    blk_ids is not None
+                    and src_kv_cache.ndim == 3
+                    and dst_kv_cache_layer.ndim == 4
+                    and src_kv_cache.shape[1] == dst_kv_cache_layer.shape[1]
+                    and src_kv_cache.shape[2] == dst_kv_cache_layer.shape[3]
+                ):
+                    idx = torch.tensor(blk_ids, dtype=torch.int64, device=dst_kv_cache_layer.device)
+                    paged = src_kv_cache.reshape(len(blk_ids), self._block_size, src_kv_cache.shape[1], -1).transpose(1, 2).contiguous()
+                    dst_kv_cache_layer.index_copy_(0, idx, paged)
+                else:
+                    block_idxs = slot_mapping // self._block_size
+                    offsets = slot_mapping % self._block_size
+                    dst_kv_cache_layer[block_idxs, :, offsets] = src_kv_cache
             else:
                 num_pages = dst_kv_cache_layer_shape[1]
                 page_size = dst_kv_cache_layer_shape[2]
-                dst_flat = dst_kv_cache_layer.reshape(2, num_pages * page_size, -1)
-                dst_flat[:, slot_mapping, ...] = src_kv_cache
+                blk_ids = _cpu_block_ids_if_full_sequential(slot_mapping, page_size)
+                tail_elems = 1
+                for dim in dst_kv_cache_layer_shape[3:]:
+                    tail_elems *= int(dim)
+                if (
+                    blk_ids is not None
+                    and dst_kv_cache_layer_shape[0] == 2
+                    and src_kv_cache.shape[0] == 2
+                    and src_kv_cache.numel() == 2 * len(blk_ids) * page_size * tail_elems
+                ):
+                    idx = torch.tensor(blk_ids, dtype=torch.int64, device=dst_kv_cache_layer.device)
+                    paged = src_kv_cache.reshape(2, len(blk_ids), page_size, *dst_kv_cache_layer_shape[3:])
+                    dst_kv_cache_layer.index_copy_(1, idx, paged)
+                else:
+                    dst_flat = dst_kv_cache_layer.reshape(2, num_pages * page_size, -1)
+                    dst_flat[:, slot_mapping, ...] = src_kv_cache
 
         metadata: KVConnectorMetadata = self._get_connector_metadata()
         assert isinstance(metadata, ExampleConnectorMetadata)
@@ -116,7 +186,7 @@ class SCDPreloadedConnector(ExampleConnector):
                     continue
 
                 kv_cache_layer = kv_cache_attr[forward_context.virtual_engine]
-                filename = self._generate_filename_debug(
+                filename = self._resolve_cached_filename(
                     layer_name, request.token_ids, request.mm_hashes
                 )
                 kv_cache = self._load_scd_kv(filename, kv_cache_layer.device)
@@ -134,6 +204,14 @@ class SCDPreloadedConnector(ExampleConnector):
             tensor = safetensors_torch.load_file(filename)["kv_cache"]  # type: ignore[union-attr]
             if self._scd_cache_device in {"cuda", "gpu"}:
                 tensor = tensor.to(device=target_device, non_blocking=True)
+            elif (
+                getattr(target_device, "type", None) == "cuda"
+                and getattr(tensor, "device", None) is not None
+                and tensor.device.type == "cpu"
+                and hasattr(tensor, "pin_memory")
+                and 0 < _tensor_nbytes(tensor) <= _MAX_PIN_MEMORY_BYTES
+            ):
+                tensor = tensor.pin_memory()
             nbytes = _tensor_nbytes(tensor)
             if self._scd_max_cache_bytes > 0 and nbytes <= self._scd_max_cache_bytes:
                 while (

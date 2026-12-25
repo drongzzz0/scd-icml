@@ -27,15 +27,18 @@ index 8fd67ca..c07f933 100644
  !!! note
 diff --git a/examples/disaggregated/scd_connector/README.md b/examples/disaggregated/scd_connector/README.md
 new file mode 100644
-index 0000000..635baec
+index 0000000..513fe1f
 --- /dev/null
 +++ b/examples/disaggregated/scd_connector/README.md
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,34 @@
 +# SCDConnectorV1: Cross-Model Semantic Cache Distillation KV Transfer
 +
 +`SCDConnectorV1` connects [Semantic Cache Distillation (`scd-icml`)](https://github.com/drongzzz0/scd-icml) to vLLM's V1 `KVConnectorBase_V1` interface.
 +
-+Unlike homogeneous KV cache connectors that require identical producer and consumer model architectures, `SCDConnectorV1` transfers prefix context from a lightweight producer model (e.g., `MistralLite` with full sliding-window-free context) into a stronger target model (e.g., `Mistral-7B-Instruct-v0.2`) using hybrid layerwise **Reuse** projections and **Learned Shared-Residual Patch** projections.
++Unlike homogeneous KV cache connectors that require identical producer and consumer model architectures, `SCDConnectorV1` transfers prefix context across models in two supported converter modes:
++
++- **`icml_reuse_patch` (SCD v2)**: Same-scale / cross-RoPE-`theta` / base-to-instruct transfer (e.g., `MistralLite <-> Mistral-7B-v0.1`, `Qwen2.5-7B`, `Llama-3.1-8B`, `Qwen3-1.7B`) via Split-Half pre-RoPE **Layerwise Reuse** + **Learned Shared-Residual Patch**.
++- **`scale_kv_v1` (SCALE-KV)**: Heterogeneous small-to-large cross-size prefill-to-decode transfer (e.g., `Qwen3-4B -> Qwen3-14B`) via ridge affine K + rank-`r` SiLU residual + frozen QR V basis/decoder/readout.
 +
 +## Installation
 +
@@ -57,17 +60,17 @@ index 0000000..635baec
 +python examples/disaggregated/scd_connector/cross_model_kv_handoff.py \
 +  --profile /path/to/profile.json \
 +  --assets /path/to/imported_assets \
-+  --target-model /path/to/Mistral-7B-Instruct-v0.2 \
++  --target-model /path/to/Mistral-7B-v0.1 \
 +  --target-manifest /path/to/model_manifest.json \
 +  --prefix-ids /path/to/prefix_ids.json \
 +  --prompt-ids /path/to/prompt_ids.json
 +```
 diff --git a/examples/disaggregated/scd_connector/cross_model_kv_handoff.py b/examples/disaggregated/scd_connector/cross_model_kv_handoff.py
 new file mode 100644
-index 0000000..c305707
+index 0000000..80934cb
 --- /dev/null
 +++ b/examples/disaggregated/scd_connector/cross_model_kv_handoff.py
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,92 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Minimal example of cross-model KV cache handoff with SCDConnectorV1."""
@@ -86,9 +89,15 @@ index 0000000..c305707
 +    parser.add_argument("--profile", required=True, help="Path to SCD profile JSON")
 +    parser.add_argument("--assets", required=True, help="Path to imported SCD assets")
 +    parser.add_argument("--target-model", required=True, help="Target model path")
-+    parser.add_argument("--target-manifest", required=True, help="Target model manifest JSON")
-+    parser.add_argument("--prefix-ids", required=True, help="JSON list of prefix token IDs")
-+    parser.add_argument("--prompt-ids", required=True, help="JSON list of full prompt token IDs")
++    parser.add_argument(
++        "--target-manifest", required=True, help="Target model manifest JSON"
++    )
++    parser.add_argument(
++        "--prefix-ids", required=True, help="JSON list of prefix token IDs"
++    )
++    parser.add_argument(
++        "--prompt-ids", required=True, help="JSON list of full prompt token IDs"
++    )
 +    parser.add_argument("--max-new-tokens", type=int, default=32)
 +    parser.add_argument(
 +        "--enforce-eager",
@@ -103,7 +112,9 @@ index 0000000..c305707
 +    from scd_runtime.resident_runner import GPUResidentConsumer
 +
 +    args = parse_args()
-+    profile = profile_from_dict(json.loads(Path(args.profile).read_text(encoding="utf-8")))
++    profile = profile_from_dict(
++        json.loads(Path(args.profile).read_text(encoding="utf-8"))
++    )
 +    prefix_ids = tuple(json.loads(Path(args.prefix_ids).read_text(encoding="utf-8")))
 +    prompt_ids = tuple(json.loads(Path(args.prompt_ids).read_text(encoding="utf-8")))
 +
@@ -131,7 +142,9 @@ index 0000000..c305707
 +            {"max_new_tokens": args.max_new_tokens, "temperature": 0.0},
 +            mode="E",
 +            import_policy="fullprefix",
-+            full_prompt_ids=prompt_ids if len(prompt_ids) == len(prefix_ids) + 1 else None,
++            full_prompt_ids=prompt_ids
++            if len(prompt_ids) == len(prefix_ids) + 1
++            else None,
 +        )
 +        print(
 +            json.dumps(
@@ -152,16 +165,17 @@ index 0000000..c305707
 +    main()
 diff --git a/tests/v1/kv_connector/unit/test_scd_connector_v1.py b/tests/v1/kv_connector/unit/test_scd_connector_v1.py
 new file mode 100644
-index 0000000..bc9b3fc
+index 0000000..f905496
 --- /dev/null
 +++ b/tests/v1/kv_connector/unit/test_scd_connector_v1.py
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,166 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Unit tests for the thin SCDConnectorV1 wrapper (runs without scd-icml installed)."""
 +
-+from types import ModuleType, SimpleNamespace
++from collections.abc import Iterable
 +import sys
++from types import ModuleType, SimpleNamespace
 +
 +import pytest
 +import torch
@@ -236,6 +250,14 @@ index 0000000..bc9b3fc
 +            calls.append(("get_finished", set(finished_req_ids)))
 +            return None, {"req-1"}
 +
++        def get_transfer_results(self, finished_req_ids):
++            calls.append(("get_transfer_results", set(finished_req_ids)))
++            return SimpleNamespace(finished_recving={"req-1"}, failed_recving=set())
++
++        def get_block_ids_with_load_errors(self):
++            calls.append(("get_block_ids_with_load_errors",))
++            return {7}
++
 +        def get_num_new_matched_tokens(self, request, num_computed_tokens):
 +            calls.append(("get_num_new_matched_tokens", num_computed_tokens))
 +            return 32, False
@@ -247,9 +269,16 @@ index 0000000..bc9b3fc
 +            calls.append(("build_connector_meta",))
 +            return KVConnectorMetadata()
 +
++        def update_connector_output(self, connector_output):
++            calls.append(("update_connector_output", connector_output))
++
 +        def request_finished(self, request, block_ids):
 +            calls.append(("request_finished", list(block_ids)))
 +            return False, None
++
++        def take_events(self) -> Iterable[object]:
++            calls.append(("take_events",))
++            yield "evt-1"
 +
 +        def shutdown(self):
 +            calls.append(("shutdown",))
@@ -276,7 +305,12 @@ index 0000000..bc9b3fc
 +    conn.save_kv_layer("layer.0", torch.empty(1), SimpleNamespace())
 +    conn.wait_for_save()
 +    assert conn.get_finished({"req-1"}) == (None, {"req-1"})
++    transfer_results = conn.get_transfer_results({"req-1"})
++    assert transfer_results.finished_recving == {"req-1"}
++    assert conn.get_block_ids_with_load_errors() == {7}
++    conn.update_connector_output("out")
 +    assert conn.request_finished(SimpleNamespace(), [1, 2]) == (False, None)
++    assert list(conn.take_events()) == ["evt-1"]
 +    conn.clear_connector_metadata()
 +    conn.shutdown()
 +
@@ -293,7 +327,11 @@ index 0000000..bc9b3fc
 +        "save_kv_layer",
 +        "wait_for_save",
 +        "get_finished",
++        "get_transfer_results",
++        "get_block_ids_with_load_errors",
++        "update_connector_output",
 +        "request_finished",
++        "take_events",
 +        "clear_connector_metadata",
 +        "shutdown",
 +    ]
@@ -313,10 +351,10 @@ index c0f0a4e..69946d1 100644
 +)
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/scd_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/scd_connector.py
 new file mode 100644
-index 0000000..1a5ce6a
+index 0000000..25c1ce1
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/scd_connector.py
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,172 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +from collections.abc import Iterable
@@ -330,7 +368,6 @@ index 0000000..1a5ce6a
 +    KVConnectorMetadata,
 +    KVConnectorRole,
 +)
-+from vllm.logger import init_logger
 +from vllm.v1.core.sched.output import SchedulerOutput
 +from vllm.v1.outputs import KVConnectorOutput
 +
@@ -342,22 +379,21 @@ index 0000000..1a5ce6a
 +    from vllm.v1.kv_cache_interface import KVCacheConfig
 +    from vllm.v1.request import Request
 +
-+logger = init_logger(__name__)
-+
 +
 +class SCDConnectorV1(KVConnectorBase_V1):
 +    """V1 KV Connector for Semantic Cache Distillation (SCD) cross-model KV transfer.
 +
-+    SCD converts prefix activations/KV from a lightweight producer model into
-+    target-model paged KV cache blocks via hybrid layerwise Reuse + learned
-+    residual Patch projections, supporting file-store, preloaded, and
-+    same-worker GPU-resident transport modes without modifying target model
-+    weights or disabling CUDA graphs.
++    SCD converts prefix activations/KV from a producer model into target-model
++    paged KV cache blocks for both same-scale cross-RoPE/base-to-instruct pairs
++    (``icml_reuse_patch``: layerwise Reuse + learned residual Patch) and
++    heterogeneous small-to-large pairs (``scale_kv_v1``: SCALE-KV), supporting
++    file-store, preloaded, and same-worker GPU-resident transport modes across
++    4D/5D KV cache layouts without disabling CUDA graphs.
 +
 +    Installation:
 +        Install the external ``scd-icml`` runtime package::
 +
-+            pip install scd-icml
++            pip install "git+https://github.com/drongzzz0/scd-icml.git"
 +
 +    Configuration:
 +        Pass ``kv_connector="SCDConnectorV1"`` via ``--kv-transfer-config``::
@@ -403,6 +439,11 @@ index 0000000..1a5ce6a
 +    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
 +        self._scd_connector.register_kv_caches(kv_caches)
 +
++    def unregister_kv_caches(self) -> None:
++        method = getattr(self._scd_connector, "unregister_kv_caches", None)
++        if callable(method):
++            method()
++
 +    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
 +        super().bind_connector_metadata(connector_metadata)
 +        self._scd_connector.bind_connector_metadata(connector_metadata)
@@ -424,9 +465,7 @@ index 0000000..1a5ce6a
 +        attn_metadata: "AttentionMetadata",
 +        **kwargs: Any,
 +    ) -> None:
-+        self._scd_connector.save_kv_layer(
-+            layer_name, kv_layer, attn_metadata, **kwargs
-+        )
++        self._scd_connector.save_kv_layer(layer_name, kv_layer, attn_metadata, **kwargs)
 +
 +    def wait_for_save(self) -> None:
 +        self._scd_connector.wait_for_save()
@@ -435,6 +474,12 @@ index 0000000..1a5ce6a
 +        self, finished_req_ids: set[str]
 +    ) -> tuple[set[str] | None, set[str] | None]:
 +        return self._scd_connector.get_finished(finished_req_ids)
++
++    def get_transfer_results(self, finished_req_ids: set[str]) -> Any:
++        method = getattr(self._scd_connector, "get_transfer_results", None)
++        if callable(method):
++            return method(finished_req_ids)
++        return super().get_transfer_results(finished_req_ids)
 +
 +    def get_block_ids_with_load_errors(self) -> set[int]:
 +        method = getattr(self._scd_connector, "get_block_ids_with_load_errors", None)

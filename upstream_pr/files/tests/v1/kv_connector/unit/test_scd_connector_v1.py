@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for the thin SCDConnectorV1 wrapper (runs without scd-icml installed)."""
 
-from types import ModuleType, SimpleNamespace
+from collections.abc import Iterable
 import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -78,6 +79,14 @@ def test_scd_connector_v1_delegates_scheduler_and_worker_hooks(
             calls.append(("get_finished", set(finished_req_ids)))
             return None, {"req-1"}
 
+        def get_transfer_results(self, finished_req_ids):
+            calls.append(("get_transfer_results", set(finished_req_ids)))
+            return SimpleNamespace(finished_recving={"req-1"}, failed_recving=set())
+
+        def get_block_ids_with_load_errors(self):
+            calls.append(("get_block_ids_with_load_errors",))
+            return {7}
+
         def get_num_new_matched_tokens(self, request, num_computed_tokens):
             calls.append(("get_num_new_matched_tokens", num_computed_tokens))
             return 32, False
@@ -89,9 +98,16 @@ def test_scd_connector_v1_delegates_scheduler_and_worker_hooks(
             calls.append(("build_connector_meta",))
             return KVConnectorMetadata()
 
+        def update_connector_output(self, connector_output):
+            calls.append(("update_connector_output", connector_output))
+
         def request_finished(self, request, block_ids):
             calls.append(("request_finished", list(block_ids)))
             return False, None
+
+        def take_events(self) -> Iterable[object]:
+            calls.append(("take_events",))
+            yield "evt-1"
 
         def shutdown(self):
             calls.append(("shutdown",))
@@ -118,7 +134,12 @@ def test_scd_connector_v1_delegates_scheduler_and_worker_hooks(
     conn.save_kv_layer("layer.0", torch.empty(1), SimpleNamespace())
     conn.wait_for_save()
     assert conn.get_finished({"req-1"}) == (None, {"req-1"})
+    transfer_results = conn.get_transfer_results({"req-1"})
+    assert transfer_results.finished_recving == {"req-1"}
+    assert conn.get_block_ids_with_load_errors() == {7}
+    conn.update_connector_output("out")
     assert conn.request_finished(SimpleNamespace(), [1, 2]) == (False, None)
+    assert list(conn.take_events()) == ["evt-1"]
     conn.clear_connector_metadata()
     conn.shutdown()
 
@@ -135,7 +156,11 @@ def test_scd_connector_v1_delegates_scheduler_and_worker_hooks(
         "save_kv_layer",
         "wait_for_save",
         "get_finished",
+        "get_transfer_results",
+        "get_block_ids_with_load_errors",
+        "update_connector_output",
         "request_finished",
+        "take_events",
         "clear_connector_metadata",
         "shutdown",
     ]

@@ -376,12 +376,17 @@ def main() -> None:
                     for local_idx, sample in enumerate(chunk_samples, start=1):
                         global_idx = chunk_start + local_idx
                         producer_capture = producer_captures[local_idx - 1]
+                        consumer_profile_layers = (
+                            "selective_recompute" in methods
+                            or bool(route.get("selected_recompute_layers"))
+                            or bool(route.get("fallback_layers"))
+                        )
                         consumer_capture = consumer.prefill(
                             sample.prompt,
                             max_length=args.max_length,
                             capture_xnorm=consumer_capture_xnorm,
                             capture_residual=consumer_capture_residual,
-                            profile_layers=True,
+                            profile_layers=consumer_profile_layers,
                         )
                         evaluate_one(global_idx, sample, producer_capture, consumer_capture, producer_session_proxy, consumer)
                         del producer_capture, consumer_capture
@@ -396,12 +401,17 @@ def main() -> None:
             consumer = TransformersRuntimeSession(model_b_path, consumer_device, dtype)
             for idx, sample in enumerate(samples, start=1):
                 producer_capture = producer.prefill(sample.prompt, max_length=args.max_length, capture_xnorm=True, profile_layers=False)
+                consumer_profile_layers = (
+                    "selective_recompute" in methods
+                    or bool(route.get("selected_recompute_layers"))
+                    or bool(route.get("fallback_layers"))
+                )
                 consumer_capture = consumer.prefill(
                     sample.prompt,
                     max_length=args.max_length,
                     capture_xnorm=consumer_capture_xnorm,
                     capture_residual=consumer_capture_residual,
-                    profile_layers=True,
+                    profile_layers=consumer_profile_layers,
                 )
                 evaluate_one(idx, sample, producer_capture, consumer_capture, producer, consumer)
                 del producer_capture, consumer_capture

@@ -43,12 +43,17 @@ def check_actual_request(admission, actual_id):
 
 def validate_scheduled_request(admission, request, profile, block_size):
     check_actual_request(admission, request.request_id)
+    lora_req = getattr(request, 'lora_request', None)
+    lora_mismatch = (
+        (profile.reader.kind == 'none' and lora_req is not None)
+        or (profile.reader.kind == 'vllm_lora' and lora_req is None)
+    )
     if (getattr(request, 'prompt_embeds', None) is not None
             or getattr(request, 'prompt_is_token_ids', None) is not None
             or getattr(request, 'mm_features', None)
-            or getattr(request, 'lora_request', None) is not None
+            or lora_mismatch
             or getattr(request, 'resumable', False)):
-        raise UnsupportedProfile('resident connector supports token-only non-resumable requests')
+        raise UnsupportedProfile('resident connector supports token-only non-resumable requests matching reader contract')
     prompt = getattr(request, 'prompt_token_ids', None)
     if prompt is None:
         raise IdentityMismatch('actual prompt tokens required')
@@ -108,6 +113,29 @@ class ResidentRegistry:
         if len(self._entries) >= self.max_entries:
             raise StoreCapacityExceeded('resident snapshot entry limit reached')
 
+    def _unique_snapshot_bytes(self, extra_packed: torch.Tensor | None = None, extra_size: int = 0) -> int:
+        seen_ptrs: set[tuple[str, int]] = set()
+        total = 0
+        for entry in self._entries.values():
+            size = int(entry['bytes'])
+            if size <= 0:
+                continue
+            packed = entry.get('packed')
+            if isinstance(packed, torch.Tensor):
+                key = (str(packed.device), int(packed.data_ptr()))
+                if key in seen_ptrs:
+                    continue
+                seen_ptrs.add(key)
+            total += size
+        if extra_size > 0:
+            if isinstance(extra_packed, torch.Tensor):
+                key = (str(extra_packed.device), int(extra_packed.data_ptr()))
+                if key not in seen_ptrs:
+                    total += extra_size
+            else:
+                total += extra_size
+        return total
+
     def publish(self, kv, *, adopt_packed: bool = False, sync_on_publish: bool = True, check_finite: bool = True):
         """Publish target KV into private worker storage.
 
@@ -141,7 +169,7 @@ class ResidentRegistry:
                     and not kv.packed_kv.is_inference()):
                 packed = kv.packed_kv
                 size = packed.numel() * packed.element_size()
-                if size + sum(entry['bytes'] for entry in self._entries.values()) > self.capacity_bytes:
+                if self._unique_snapshot_bytes(packed, size) > self.capacity_bytes:
                     raise StoreCapacityExceeded('resident snapshots exceed aggregate capacity')
                 if check_finite and not bool(torch.isfinite(packed).all()):
                     raise ArtifactCorrupt('nonfinite resident snapshot')
@@ -190,7 +218,7 @@ class ResidentRegistry:
                     if tuple(tensor.shape) != shape or tensor.dtype != torch.bfloat16 or tensor.device != self.device:
                         raise ArtifactCorrupt('resident geometry/device/dtype differs')
                     size += tensor.numel() * tensor.element_size()
-            if size + sum(entry['bytes'] for entry in self._entries.values()) > self.capacity_bytes:
+            if self._unique_snapshot_bytes(extra_size=size) > self.capacity_bytes:
                 raise StoreCapacityExceeded('resident snapshots exceed aggregate capacity')
 
             with torch.inference_mode(False), torch.no_grad():
@@ -428,7 +456,17 @@ class ResidentRegistry:
             entry.update(phase='FAILED', receipt=None, kv=None, packed=None, bytes=0, async_drained=True)
             del entry['async_load']
 
-    def load_packed_fast(self, admission, actual_request_id, destinations, slots_list, capability, *, sync_after_write: bool = False):
+    def load_packed_fast(
+        self,
+        admission,
+        actual_request_id,
+        destinations,
+        slots_list,
+        capability,
+        *,
+        sync_after_write: bool = False,
+        paged_cache: dict[tuple[int, int, int, int], torch.Tensor] | None = None,
+    ):
         """Stream-ordered zero-stall load for [L, n, H, 2*D] packed snapshots.
 
         Enqueues page-level index_copy_ on the worker's active compute stream
@@ -456,7 +494,7 @@ class ResidentRegistry:
                     raise IdentityMismatch('resident destinations incomplete')
 
                 write_started = time.perf_counter()
-                write_packed_layers_fast(destinations, packed, slots_list, capability)
+                write_packed_layers_fast(destinations, packed, slots_list, capability, paged_cache=paged_cache)
                 if self.device.type == 'cuda':
                     packed.record_stream(torch.cuda.current_stream(self.device))
                 write_ms = (time.perf_counter() - write_started) * 1000
@@ -641,7 +679,7 @@ class ResidentRegistry:
             return {
                 'session_id': self.session_id,
                 'entries': len(entries),
-                'snapshot_bytes': sum(e['bytes'] for e in entries),
+                'snapshot_bytes': self._unique_snapshot_bytes(),
                 'snapshots': sum(e['kv'] is not None for e in entries),
                 'admissions': sum(e['phase'] == 'ADMITTED' for e in entries),
                 'receipts': sum(e['receipt'] is not None for e in entries),

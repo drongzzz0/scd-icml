@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 
+from .rope import ROPE_LAYOUT_SPLIT_HALF, normalize_rope_layout
 from .torch_utils import require_torch, tensor_to_device, tensor_to_numpy
 
 
@@ -52,10 +53,12 @@ class ReuseWeights:
     max_groups: int = 0
     k_de_rope: bool = True
     k_re_rope: bool = True
+    rope_layout: str = ROPE_LAYOUT_SPLIT_HALF
     translator_hidden_dim: int = 0
     translator_activation: str = SHARED_Z_ACTIVATION_IDENTITY
 
     def __post_init__(self) -> None:
+        self.rope_layout = normalize_rope_layout(self.rope_layout)
         if self.rank_k <= 0:
             self.rank_k = int(self.rank)
         if self.rank_v <= 0:
@@ -227,32 +230,44 @@ def _maybe_center_rows(x, mean, *, subtract: bool):
 
 def _center_moments_torch(aa, ab, bb, sum_a, sum_b, count: float):
     t = require_torch()
-    if count <= 0:
-        return aa, ab, bb, None, None
-    mean_a = (sum_a / count).to(dtype=t.float32)
-    mean_b = (sum_b / count).to(dtype=t.float32)
-    aa = aa - count * t.outer(mean_a, mean_a)
-    ab = ab - count * t.outer(mean_a, mean_b)
-    bb = bb - count * t.outer(mean_b, mean_b)
-    return aa, ab, bb, mean_a, mean_b
+    count_f = float(count)
+    if count_f <= 0:
+        return aa.to(dtype=t.float64), ab.to(dtype=t.float64), bb.to(dtype=t.float64), None, None
+    aa64 = aa.to(dtype=t.float64)
+    ab64 = ab.to(dtype=t.float64)
+    bb64 = bb.to(dtype=t.float64)
+    mean_a64 = sum_a.to(dtype=t.float64) / count_f
+    mean_b64 = sum_b.to(dtype=t.float64) / count_f
+    aa64 = aa64 - count_f * t.outer(mean_a64, mean_a64)
+    ab64 = ab64 - count_f * t.outer(mean_a64, mean_b64)
+    bb64 = bb64 - count_f * t.outer(mean_b64, mean_b64)
+    # Symmetrize second-moment blocks against tiny rounding asymmetry
+    aa64 = 0.5 * (aa64 + aa64.T)
+    bb64 = 0.5 * (bb64 + bb64.T)
+    return aa64, ab64, bb64, mean_a64.to(dtype=t.float32), mean_b64.to(dtype=t.float32)
 
 
 def _group_shared_z_from_centered_moments_torch(aa, ab, bb, rank: int, ridge_lambda: float):
     t = require_torch()
-    gram = t.cat([t.cat([aa, ab], dim=1), t.cat([ab.T, bb], dim=1)], dim=0)
+    aa64 = 0.5 * (aa.to(dtype=t.float64) + aa.to(dtype=t.float64).T)
+    ab64 = ab.to(dtype=t.float64)
+    bb64 = 0.5 * (bb.to(dtype=t.float64) + bb.to(dtype=t.float64).T)
+    gram = t.cat([t.cat([aa64, ab64], dim=1), t.cat([ab64.T, bb64], dim=1)], dim=0)
+    gram = 0.5 * (gram + gram.T)
     eigvals, eigvecs = t.linalg.eigh(gram)
     order = t.argsort(eigvals, descending=True)
     r = min(rank, eigvecs.shape[1])
-    basis = eigvecs[:, order[:r]].to(dtype=t.float32)
+    basis = eigvecs[:, order[:r]]
 
-    reg_in = ridge_lambda * t.eye(aa.shape[0], device=aa.device, dtype=aa.dtype)
-    lhs_enc = t.linalg.pinv(aa + reg_in)
-    xy = t.cat([aa, ab], dim=1)
+    reg_in = float(ridge_lambda) * t.eye(aa64.shape[0], device=aa64.device, dtype=t.float64)
+    lhs_enc = t.linalg.pinv(aa64 + reg_in)
+    xy = t.cat([aa64, ab64], dim=1)
     enc = lhs_enc @ xy @ basis
 
     ztz = basis.T @ gram @ basis
-    reg_latent = ridge_lambda * t.eye(ztz.shape[0], device=ztz.device, dtype=ztz.dtype)
-    rhs = basis.T @ t.cat([ab, bb], dim=0)
+    ztz = 0.5 * (ztz + ztz.T)
+    reg_latent = float(ridge_lambda) * t.eye(ztz.shape[0], device=ztz.device, dtype=t.float64)
+    rhs = basis.T @ t.cat([ab64, bb64], dim=0)
     dec = t.linalg.pinv(ztz + reg_latent) @ rhs
     return enc.to(dtype=t.float32), dec.to(dtype=t.float32)
 
@@ -450,6 +465,7 @@ def move_reuse_weights(weights: ReuseWeights, device: str, dtype: str = "float32
         max_groups=weights.max_groups,
         k_de_rope=weights.k_de_rope,
         k_re_rope=weights.k_re_rope,
+        rope_layout=weights.rope_layout,
         translator_hidden_dim=weights.translator_hidden_dim,
         translator_activation=weights.translator_activation,
     )
@@ -486,6 +502,7 @@ def reuse_weights_to_numpy(weights: ReuseWeights) -> ReuseWeights:
         max_groups=weights.max_groups,
         k_de_rope=weights.k_de_rope,
         k_re_rope=weights.k_re_rope,
+        rope_layout=weights.rope_layout,
         translator_hidden_dim=weights.translator_hidden_dim,
         translator_activation=weights.translator_activation,
     )

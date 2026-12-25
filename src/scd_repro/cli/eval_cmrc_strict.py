@@ -405,6 +405,11 @@ def main() -> None:
         sample_logs: dict[str, list[dict[str, object]]] = {method: [] for method in methods}
         combined_sample_logs: list[dict[str, object]] = []
 
+        consumer_profile_layers = (
+            "selective_recompute" in methods
+            or bool(route.get("selected_recompute_layers"))
+            or bool(route.get("fallback_layers"))
+        )
         for idx, sample in enumerate(samples, start=1):
             producer_capture = producer.prefill(sample.prompt, max_length=args.max_length, capture_xnorm=True, profile_layers=False)
             consumer_capture = consumer.prefill(
@@ -412,7 +417,7 @@ def main() -> None:
                 max_length=args.max_length,
                 capture_xnorm=consumer_capture_xnorm,
                 capture_residual=consumer_capture_residual,
-                profile_layers=True,
+                profile_layers=consumer_profile_layers,
             )
             assert_same_tokenization(producer_capture, consumer_capture)
 

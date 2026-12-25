@@ -12,9 +12,11 @@ This directory contains everything needed to open a clean upstream Pull Request 
    - `SCDGPUConnectorV1`
    - `SCDPreloadedConnector`
 
+   Alternatively, you can load it directly via vLLM's dynamic module loader without plugin entry points by passing `"kv_connector": "SCDConnectorV1Impl", "kv_connector_module_path": "scd_vllm.vllm_v1_adapter"` inside `--kv-transfer-config`.
+
 2. **Upstream Native Registration (`upstream_pr/`)**:
    Follows the official thin-wrapper pattern used by `FlexKVConnectorV1` and `LMCacheConnectorV1`:
-   - `vllm/distributed/kv_transfer/kv_connector/v1/scd_connector.py` (~160 lines, Apache-2.0 header, delegates to `scd_vllm.vllm_v1_adapter.SCDConnectorV1Impl`)
+   - `vllm/distributed/kv_transfer/kv_connector/v1/scd_connector.py` (~170 lines, Apache-2.0 header, delegates all V1 scheduler/worker/async hooks to `scd_vllm.vllm_v1_adapter.SCDConnectorV1Impl`)
    - `vllm/distributed/kv_transfer/kv_connector/factory.py` (4-line lazy `KVConnectorFactory.register_connector("SCDConnectorV1", ...)`)
    - `docs/features/disagg_prefill.md` (concise usage entry)
    - `examples/disaggregated/scd_connector/` (minimal runnable script + README)
